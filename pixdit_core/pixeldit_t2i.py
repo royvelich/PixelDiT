@@ -433,24 +433,30 @@ class MMDiTJointAttention(nn.Module):
 
         n_txt = Ny if text_on else 0
         if isolate_refs and num_views > 1:
-            if not joint_views or attn_mask is not None:
-                raise NotImplementedError(
-                    "reference isolation needs merged views and no explicit attention mask"
-                )
+            if not joint_views:
+                raise NotImplementedError("reference isolation needs merged views")
             # Directional isolation. Token axis is [text | render | ref_1 .. ref_K]. Text and
             # render queries see every key (render may USE references); reference queries see
             # reference keys only, so no render- or text-derived information (text is updated
             # from render tokens) can enter a reference token. Two SDPA calls instead of a
             # [Q,K] boolean mask keeps the fused kernels and costs no mask memory.
+            #
+            # ``attn_mask`` here follows torch SDPA semantics (True = may attend), shaped
+            # [B_txt,1,1,n_txt + V*L] over the KEY axis. The open call takes it whole; the
+            # reference-only call takes the slice over reference keys, so a text padding mask
+            # applies to the open queries and an (always-attendable) image slice to the rest.
             split = n_txt + Nx
+            mask_open = attn_mask
+            mask_refs = attn_mask[..., split:] if attn_mask is not None else None
             out_open = F.scaled_dot_product_attention(
-                q_joint[:, :, :split], k_joint, v_joint, dropout_p=0.0
+                q_joint[:, :, :split], k_joint, v_joint, dropout_p=0.0, attn_mask=mask_open
             )
             out_refs = F.scaled_dot_product_attention(
                 q_joint[:, :, split:],
                 k_joint[:, :, split:],
                 v_joint[:, :, split:],
                 dropout_p=0.0,
+                attn_mask=mask_refs,
             )
             out_joint = torch.cat([out_open, out_refs], dim=2)
         else:
@@ -929,7 +935,19 @@ class PixDiT_T2I(nn.Module):
                     m = m.squeeze(1)
                 if m.dim() == 3 and m.size(1) == 1:
                     m = m.squeeze(1)
-                if m.dim() == 2:
+                if m.dim() == 2 and isolate_refs:
+                    # Directional-isolation path: build the mask with SDPA polarity (True =
+                    # attend). Real text tokens and every image token are attendable; only
+                    # padded text keys are not. (The legacy branch below marks PADDING as True,
+                    # the opposite polarity, and is left untouched for the default path.)
+                    attend_text = (m[:, :Ltxt] != 0)
+                    attend_img = torch.ones(
+                        (Btxt, num_views * L), dtype=torch.bool, device=x.device
+                    )
+                    attn_mask_joint = torch.cat([attend_text, attend_img], dim=1).view(
+                        Btxt, 1, 1, Ltxt + num_views * L
+                    )
+                elif m.dim() == 2:
                     pad = (m == 0)
                     joint_views = not self.patch_correspondence_enabled
                     image_tokens = num_views * L if joint_views else L
@@ -981,8 +999,12 @@ class PixDiT_T2I(nn.Module):
         x_pixels = self.pixel_embedder(x, img_height=H, img_width=W, patch_size=self.patch_size)
         if depth is not None:
             x_pixels = x_pixels + self._embed_pixel_depth(depth, H, W)
+        # The text padding mask only concerns the patch blocks' text keys; pixel attention is
+        # image-only. The legacy path forwards it anyway (unchanged); the isolation path, which
+        # builds a correct text-key mask, must not hand a [B,1,1,Ltxt+V*L] key mask to it.
+        pixel_mask = None if isolate_refs else mask
         for blk in self.pixel_blocks:
-            x_pixels = blk(x_pixels, s_cond, H, W, self.patch_size, mask)
+            x_pixels = blk(x_pixels, s_cond, H, W, self.patch_size, pixel_mask)
 
         pixel_features = x_pixels
         if (
@@ -1019,8 +1041,9 @@ class PixDiT_T2I(nn.Module):
         """Decode reference pixel features aligned onto the render token grid.
 
         Returns ``{"x": [S,C,H,W] shared-head output, "patch_coverage": [S,L] bool}``. The
-        output lives in the SAME parameterisation as the render row's flow prediction. Only
-        reference rows are read, and with ``isolate_refs`` they carry no render information.
+        output is a DIRECT clean-image (x0) prediction of the target view: it is not a velocity
+        and no render ``x_t``/sigma enters it. Only reference rows are read, and with
+        ``isolate_refs`` they carry no render information.
         """
         samples = pixel_features.shape[0] // (num_views * L)
         pixel_count = pixel_features.shape[1]
