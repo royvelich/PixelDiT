@@ -103,6 +103,60 @@ class PatchGeometryEmbedder(nn.Module):
         return self.proj_out(F.silu(self.proj_in(geometry)))
 
 
+def align_reference_features(
+    features: torch.Tensor,
+    indices: torch.Tensor,
+    valid: torch.Tensor,
+    support: torch.Tensor,
+):
+    """Place reference features on the render token grid with support-weighted aggregation.
+
+    ``features`` is ``[B,K,L,*F]`` (reference token axis ``L`` is dim 2, any trailing feature
+    shape), ``indices/valid/support`` are the GS-depth patch correspondence tensors
+    ``[B,K,L,S]``: for render token ``l`` slot ``s`` of reference ``k``, ``indices`` names the
+    source token, ``valid`` says the slot is in bounds around a supported centre, and ``support``
+    is the number of z-buffered, target-depth-consistent pixel votes.
+
+    Every (k,s) candidate is weighted by its vote count, so the result is a convex combination of
+    source tokens -- never a hard whole-token transplant. ``coverage[b,l]`` is True iff some
+    candidate has ``valid`` and positive support; uncovered tokens get exactly zero features.
+    Returns ``(aligned [B,L,*F] float32, coverage [B,L] bool)``.
+    """
+    if features.dim() < 4:
+        raise ValueError(f"features must be [B,K,L,...], got {tuple(features.shape)}")
+    batch, refs, tokens = features.shape[:3]
+    if indices.shape != valid.shape or indices.shape != support.shape:
+        raise ValueError("indices, valid and support must share one [B,K,L,S] shape")
+    if tuple(indices.shape[:3]) != (batch, refs, tokens):
+        raise ValueError(
+            f"correspondence {tuple(indices.shape)} does not match features {tuple(features.shape)}"
+        )
+    if indices.numel() and (indices.min() < 0 or indices.max() >= tokens):
+        raise ValueError("correspondence indices fall outside the reference token grid")
+    feature_shape = features.shape[3:]
+    flat = features.reshape(batch, refs, tokens, -1).float()
+    width = flat.shape[-1]
+    weights = (support.float() * valid.to(torch.float32)).clamp_min(0.0)
+    weights = weights.to(device=flat.device)
+    indices = indices.to(device=flat.device, dtype=torch.long)
+    total = weights.sum(dim=(1, 3))
+    coverage = total > 0
+    accumulated = flat.new_zeros(batch, tokens, width)
+    # Loop over (k,s) instead of materialising [B,K,L,S,F]: the gathered tensors are large and
+    # autograd only needs the integer indices to route gradients back.
+    for k in range(refs):
+        for slot in range(indices.shape[-1]):
+            gathered = torch.gather(
+                flat[:, k],
+                1,
+                indices[:, k, :, slot, None].expand(-1, -1, width),
+            )
+            accumulated = accumulated + gathered * weights[:, k, :, slot, None]
+    aligned = accumulated / total.clamp_min(1e-12)[..., None]
+    aligned = torch.where(coverage[..., None], aligned, torch.zeros_like(aligned))
+    return aligned.reshape(batch, tokens, *feature_shape), coverage
+
+
 class PatchCorrespondenceFusion(nn.Module):
     """Fuse reference patch embeddings into render-aligned patch tokens.
 
@@ -303,6 +357,7 @@ class MMDiTJointAttention(nn.Module):
             attn_mask: torch.Tensor = None,
             num_views: int = 1,
             joint_views: bool = True,
+            isolate_refs: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # y is None when the text stream is disabled: the attention then runs single-stream over
         # the image tokens alone. Everything text-shaped below is skipped rather than fed zeros, so
@@ -376,8 +431,30 @@ class MMDiTJointAttention(nn.Module):
             else:
                 q_joint, k_joint, v_joint = qx, kx, vx
 
-        out_joint = F.scaled_dot_product_attention(q_joint, k_joint, v_joint, dropout_p=0.0, attn_mask=attn_mask)
         n_txt = Ny if text_on else 0
+        if isolate_refs and num_views > 1:
+            if not joint_views or attn_mask is not None:
+                raise NotImplementedError(
+                    "reference isolation needs merged views and no explicit attention mask"
+                )
+            # Directional isolation. Token axis is [text | render | ref_1 .. ref_K]. Text and
+            # render queries see every key (render may USE references); reference queries see
+            # reference keys only, so no render- or text-derived information (text is updated
+            # from render tokens) can enter a reference token. Two SDPA calls instead of a
+            # [Q,K] boolean mask keeps the fused kernels and costs no mask memory.
+            split = n_txt + Nx
+            out_open = F.scaled_dot_product_attention(
+                q_joint[:, :, :split], k_joint, v_joint, dropout_p=0.0
+            )
+            out_refs = F.scaled_dot_product_attention(
+                q_joint[:, :, split:],
+                k_joint[:, :, split:],
+                v_joint[:, :, split:],
+                dropout_p=0.0,
+            )
+            out_joint = torch.cat([out_open, out_refs], dim=2)
+        else:
+            out_joint = F.scaled_dot_product_attention(q_joint, k_joint, v_joint, dropout_p=0.0, attn_mask=attn_mask)
         out_x = out_joint[:, :, n_txt:, :]
         if joint_views:
             out_x = split_views(out_x, num_views, Nx)
@@ -427,6 +504,7 @@ class MMDiTBlockT2I(nn.Module):
         attn_mask=None,
         num_views=1,
         joint_views=True,
+        isolate_refs=False,
     ):
         # `c` is per IMAGE row, i.e. at B*V. The text stream is at B, so its modulation must be
         # fed the render rows only: b-major rows mean sample b's render is row b*V, which is
@@ -447,6 +525,7 @@ class MMDiTBlockT2I(nn.Module):
             attn_mask,
             num_views,
             joint_views,
+            isolate_refs,
         )
         x = x + gate_msa_x * attn_x
         x = x + gate_mlp_x * self.mlp_x(apply_adaln(self.norm_x2(x), shift_mlp_x, scale_mlp_x))
@@ -486,6 +565,7 @@ class PixDiT_T2I(nn.Module):
         patch_correspondence_fusion: str = "residual_mean",
         patch_correspondence_weighting: str = "support",
         patch_correspondence_include_render: bool = True,
+        ref_output_enabled: bool = False,
         depth_channel_enabled: bool = False,
         depth_channel_dim: int = 1,
     ):
@@ -510,6 +590,16 @@ class PixDiT_T2I(nn.Module):
         self.patch_correspondence_enabled = bool(
             patch_correspondence_enabled
         )
+        # Reference-output auxiliary mode: reference tokens are isolated from render/text tokens
+        # (see MMDiTJointAttention), and reference pixel features can be aligned onto the render
+        # grid and decoded by the shared final_layer. No parameters are added.
+        self.ref_output_enabled = bool(ref_output_enabled)
+        if self.ref_output_enabled and self.patch_correspondence_enabled:
+            raise ValueError(
+                "ref_output_enabled is incompatible with embedding-level patch correspondence "
+                "fusion (it needs the merged cross-view attention)"
+            )
+        self.last_ref_output = None
         self.depth_channel_enabled = bool(depth_channel_enabled)
         self.depth_channel_dim = int(depth_channel_dim)
         if self.depth_channel_enabled and self.depth_channel_dim < 1:
@@ -747,6 +837,7 @@ class PixDiT_T2I(nn.Module):
         patch_correspondence_valid=None,
         patch_correspondence_support=None,
         depth=None,
+        ref_output_target=False,
     ):
         """``num_views`` > 1 means ``x`` holds V views per sample, stacked **b-major** on the
         batch axis (row ``b*V + v``); see ``merge_views``. The views meet only inside the patch
@@ -758,6 +849,8 @@ class PixDiT_T2I(nn.Module):
         because the text stream is shared across a sample's views.
         """
         B, _, H, W = x.shape          # B here is B*V: one row per (sample, view)
+        self.last_ref_output = None
+        isolate_refs = self.ref_output_enabled and num_views > 1
         Hs = H // self.patch_size
         Ws = W // self.patch_size
         L = Hs * Ws
@@ -867,6 +960,7 @@ class PixDiT_T2I(nn.Module):
                     attn_mask_joint,
                     num_views,
                     joint_views=not self.patch_correspondence_enabled,
+                    isolate_refs=isolate_refs,
                 )
                 if 0 < self.repa_encoder_index == (i + 1):
                     self.last_repa_tokens = s
@@ -890,10 +984,57 @@ class PixDiT_T2I(nn.Module):
         for blk in self.pixel_blocks:
             x_pixels = blk(x_pixels, s_cond, H, W, self.patch_size, mask)
 
+        pixel_features = x_pixels
+        if (
+            ref_output_target
+            and isolate_refs
+            and patch_correspondence_indices is not None
+        ):
+            self.last_ref_output = self._decode_aligned_references(
+                pixel_features,
+                num_views,
+                L,
+                H,
+                W,
+                patch_correspondence_indices,
+                patch_correspondence_valid,
+                patch_correspondence_support,
+            )
+        return self._decode_pixels(pixel_features, B, L, H, W)
+
+    def _decode_pixels(self, x_pixels, rows, L, H, W):
+        """Shared image head: ``[rows*L, P2, D]`` pixel features -> ``[rows, C, H, W]``."""
         x_pixels = self.final_layer(x_pixels)
         C_out = self.out_channels
         P2 = self.patch_size * self.patch_size
-        x_pixels = x_pixels.view(B, L, P2, C_out).permute(0, 3, 2, 1).contiguous()
-        x_pixels = x_pixels.view(B, C_out * P2, L)
-        x_img = torch.nn.functional.fold(x_pixels, (H, W), kernel_size=self.patch_size, stride=self.patch_size)
-        return x_img
+        x_pixels = x_pixels.view(rows, L, P2, C_out).permute(0, 3, 2, 1).contiguous()
+        x_pixels = x_pixels.view(rows, C_out * P2, L)
+        return torch.nn.functional.fold(
+            x_pixels, (H, W), kernel_size=self.patch_size, stride=self.patch_size
+        )
+
+    def _decode_aligned_references(
+        self, pixel_features, num_views, L, H, W, indices, valid, support
+    ):
+        """Decode reference pixel features aligned onto the render token grid.
+
+        Returns ``{"x": [S,C,H,W] shared-head output, "patch_coverage": [S,L] bool}``. The
+        output lives in the SAME parameterisation as the render row's flow prediction. Only
+        reference rows are read, and with ``isolate_refs`` they carry no render information.
+        """
+        samples = pixel_features.shape[0] // (num_views * L)
+        pixel_count = pixel_features.shape[1]
+        refs = pixel_features.view(samples, num_views, L, pixel_count, -1)[:, 1:]
+        expected = (samples, num_views - 1, L)
+        for name, tensor in (("indices", indices), ("valid", valid), ("support", support)):
+            if tuple(tensor.shape[:3]) != expected:
+                raise ValueError(
+                    f"patch_correspondence_{name} expected [B={samples},K={num_views - 1},"
+                    f"L={L},S], got {tuple(tensor.shape)}"
+                )
+        aligned, coverage = align_reference_features(refs, indices, valid, support)
+        aligned = aligned.to(pixel_features.dtype).reshape(samples * L, pixel_count, -1)
+        return {
+            "x": self._decode_pixels(aligned, samples, L, H, W),
+            "patch_coverage": coverage,
+        }

@@ -67,6 +67,7 @@ class PixDiTTrainer(nn.Module):
         pit_adaln_post_modulation = bool(extra.get("pit_adaln_post_modulation", False))
         patch_geometry_kwargs = {}
         patch_correspondence_kwargs = {}
+        ref_output_kwargs = {}
         depth_channel_kwargs = {}
         try:
             from restore.config import get_active
@@ -97,6 +98,8 @@ class PixDiTTrainer(nn.Module):
                     restore_cfg.patch_correspondence_include_render
                 ),
             }
+        if restore_cfg is not None and restore_cfg.ref_output_target_enabled():
+            ref_output_kwargs = {"ref_output_enabled": True}
         if (
             restore_cfg is not None
             and restore_cfg.depth_conditioning_enabled()
@@ -128,6 +131,7 @@ class PixDiTTrainer(nn.Module):
             pit_adaln_post_modulation=pit_adaln_post_modulation,
             **patch_geometry_kwargs,
             **patch_correspondence_kwargs,
+            **ref_output_kwargs,
             **depth_channel_kwargs,
         )
 
@@ -181,6 +185,9 @@ class PixDiTTrainer(nn.Module):
             if isinstance(data_info, dict)
             else None
         )
+        ref_output_target = bool(
+            isinstance(data_info, dict) and data_info.get("ref_output_target", False)
+        )
         if y is None:
             # Text stream disabled: nothing to squeeze, check or cast. The core skips every
             # text-shaped module rather than being fed zeros, so no text weight is touched.
@@ -198,8 +205,9 @@ class PixDiTTrainer(nn.Module):
                 patch_correspondence_valid=patch_correspondence_valid,
                 patch_correspondence_support=patch_correspondence_support,
                 depth=depth,
+                ref_output_target=ref_output_target,
             )
-            return {"x": out, "repa_loss": None}
+            return self._with_ref_output({"x": out, "repa_loss": None})
         if y.dim() == 4:
             y_proc = y.squeeze(1)
         elif y.dim() == 3:
@@ -229,6 +237,7 @@ class PixDiTTrainer(nn.Module):
             patch_correspondence_valid=patch_correspondence_valid,
             patch_correspondence_support=patch_correspondence_support,
             depth=depth,
+            ref_output_target=ref_output_target,
         )
         repa_loss = None
         if repa_tokens is not None:
@@ -258,7 +267,15 @@ class PixDiTTrainer(nn.Module):
                 else:
                     repa_tokens = F.normalize(repa_tokens, dim=-1)
                     repa_loss = -((proj_tokens * repa_tokens).sum(dim=-1)).mean()
-        return {"x": out, "repa_loss": repa_loss}
+        return self._with_ref_output({"x": out, "repa_loss": repa_loss})
+
+    def _with_ref_output(self, result):
+        """Attach the aligned-reference decode only when the core produced one (default-off keeps
+        the returned dict byte-for-byte what upstream returns)."""
+        ref_output = getattr(self.core, "last_ref_output", None)
+        if ref_output is not None:
+            result["ref_output"] = ref_output
+        return result
 
     def forward_with_dpmsolver(self, x, timestep, y=None, mask=None, **kwargs):
         out = self.forward(x, timestep, y, mask, **kwargs)
