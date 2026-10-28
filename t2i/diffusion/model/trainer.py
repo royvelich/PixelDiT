@@ -68,6 +68,7 @@ class PixDiTTrainer(nn.Module):
         patch_geometry_kwargs = {}
         patch_correspondence_kwargs = {}
         patch_grid_fusion_kwargs = {}
+        patch_prope_kwargs = {}
         ref_output_kwargs = {}
         depth_channel_kwargs = {}
         try:
@@ -124,6 +125,14 @@ class PixDiTTrainer(nn.Module):
                     restore_cfg.patch_grid_fusion_isolate_reference
                 ),
             }
+        if (
+            restore_cfg is not None
+            and restore_cfg.patch_prope_attention
+        ):
+            patch_prope_kwargs = {
+                "patch_prope_attention_enabled": True,
+                "prope_freq_base": restore_cfg.prope_freq_base,
+            }
         if restore_cfg is not None and restore_cfg.ref_output_target_enabled():
             ref_output_kwargs = {"ref_output_enabled": True}
         if (
@@ -158,6 +167,7 @@ class PixDiTTrainer(nn.Module):
             **patch_geometry_kwargs,
             **patch_correspondence_kwargs,
             **patch_grid_fusion_kwargs,
+            **patch_prope_kwargs,
             **ref_output_kwargs,
             **depth_channel_kwargs,
         )
@@ -207,6 +217,16 @@ class PixDiTTrainer(nn.Module):
             if isinstance(data_info, dict)
             else None
         )
+        prope_w2cs = (
+            data_info.get("prope_w2cs")
+            if isinstance(data_info, dict)
+            else None
+        )
+        prope_intrinsics = (
+            data_info.get("prope_intrinsics")
+            if isinstance(data_info, dict)
+            else None
+        )
         depth = (
             data_info.get("depth")
             if isinstance(data_info, dict)
@@ -231,6 +251,8 @@ class PixDiTTrainer(nn.Module):
                 patch_correspondence_indices=patch_correspondence_indices,
                 patch_correspondence_valid=patch_correspondence_valid,
                 patch_correspondence_support=patch_correspondence_support,
+                prope_w2cs=prope_w2cs,
+                prope_intrinsics=prope_intrinsics,
                 depth=depth,
                 ref_output_target=ref_output_target,
             )
@@ -263,6 +285,8 @@ class PixDiTTrainer(nn.Module):
             patch_correspondence_indices=patch_correspondence_indices,
             patch_correspondence_valid=patch_correspondence_valid,
             patch_correspondence_support=patch_correspondence_support,
+            prope_w2cs=prope_w2cs,
+            prope_intrinsics=prope_intrinsics,
             depth=depth,
             ref_output_target=ref_output_target,
         )

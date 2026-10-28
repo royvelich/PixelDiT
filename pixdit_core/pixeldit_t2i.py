@@ -5,6 +5,7 @@ import torch.nn.functional as F
 from typing import Tuple
 
 from .pixeldit_c2i import PatchTokenEmbedder, PixelTokenEmbedder, PiTBlock
+from .prope import PropeDotProductAttention
 from .modules import (
     FinalLayer,
     FeedForward,
@@ -778,8 +779,142 @@ class MMDiTJointAttention(nn.Module):
         return out_x, out_y
 
 
+class PatchPropeAttention(nn.Module):
+    """Camera-relative sidecar attention over patch-level image tokens only.
+
+    The pretrained 2D-RoPE image/text attention runs first and remains unchanged.
+    This module has separate weights, and its output projection starts at zero so
+    enabling it is an exact no-op before training.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        qkv_bias: bool = False,
+        freq_base: float = 100.0,
+    ):
+        super().__init__()
+        if dim % num_heads:
+            raise ValueError("dim must be divisible by num_heads")
+        self.dim = int(dim)
+        self.num_heads = int(num_heads)
+        self.head_dim = self.dim // self.num_heads
+        if self.head_dim % 8:
+            raise ValueError(
+                "PRoPE attention head width must be divisible by 8, got "
+                f"{self.head_dim}"
+            )
+        self.qkv = nn.Linear(self.dim, 3 * self.dim, bias=qkv_bias)
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+        self.prope = PropeDotProductAttention(
+            self.head_dim,
+            freq_base=freq_base,
+        )
+        self.proj = nn.Linear(self.dim, self.dim)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        num_views: int,
+        prope_w2cs: torch.Tensor,
+        prope_intrinsics: torch.Tensor,
+        grid_height: int,
+        grid_width: int,
+        isolate_refs: bool = False,
+    ) -> torch.Tensor:
+        rows, tokens_per_view, channels = x.shape
+        if num_views < 2:
+            raise ValueError(
+                "patch PRoPE attention requires at least one reference view"
+            )
+        if rows % num_views:
+            raise ValueError(
+                f"image rows {rows} are not divisible by num_views={num_views}"
+            )
+        if tokens_per_view != grid_height * grid_width:
+            raise ValueError(
+                f"patch token count {tokens_per_view} != "
+                f"grid {grid_height}x{grid_width}"
+            )
+        batch = rows // num_views
+        if tuple(prope_w2cs.shape) != (batch, num_views, 4, 4):
+            raise ValueError(
+                "PRoPE w2cs must be "
+                f"{(batch, num_views, 4, 4)}, got {tuple(prope_w2cs.shape)}"
+            )
+        if tuple(prope_intrinsics.shape) != (batch, num_views, 3, 3):
+            raise ValueError(
+                "PRoPE intrinsics must be "
+                f"{(batch, num_views, 3, 3)}, got "
+                f"{tuple(prope_intrinsics.shape)}"
+            )
+
+        qkv = self.qkv(x).reshape(
+            rows,
+            tokens_per_view,
+            3,
+            self.num_heads,
+            self.head_dim,
+        ).permute(2, 0, 3, 1, 4)
+        query, key, value = qkv[0], qkv[1], qkv[2]
+        query = merge_views(self.q_norm(query), num_views)
+        key = merge_views(self.k_norm(key), num_views)
+        value = merge_views(value, num_views)
+
+        self.prope.update_coeffs(grid_width, grid_height, x.device)
+        self.prope.prepare(prope_w2cs, prope_intrinsics)
+        query_pose = self.prope.apply_to_q(query).to(query.dtype)
+        key_pose = self.prope.apply_to_kv(key).to(key.dtype)
+        value_pose = self.prope.apply_to_kv(value).to(value.dtype)
+
+        if isolate_refs:
+            # View-major tokens are [render | ref_1 | ...]. Render queries may
+            # use every view; reference queries remain reference-only.
+            split = tokens_per_view
+            render_output = F.scaled_dot_product_attention(
+                query_pose[:, :, :split],
+                key_pose,
+                value_pose,
+                dropout_p=0.0,
+            )
+            reference_output = F.scaled_dot_product_attention(
+                query_pose[:, :, split:],
+                key_pose[:, :, split:],
+                value_pose[:, :, split:],
+                dropout_p=0.0,
+            )
+            output = torch.cat([render_output, reference_output], dim=2)
+        else:
+            output = F.scaled_dot_product_attention(
+                query_pose,
+                key_pose,
+                value_pose,
+                dropout_p=0.0,
+            )
+
+        output = self.prope.apply_to_output(output).to(value.dtype)
+        output = split_views(output, num_views, tokens_per_view)
+        output = output.transpose(1, 2).reshape(
+            rows, tokens_per_view, channels
+        )
+        return self.proj(output)
+
+
 class MMDiTBlockT2I(nn.Module):
-    def __init__(self, hidden_size, groups, mlp_ratio=4.0, adaLN_modulation_img=None, adaLN_modulation_txt=None):
+    def __init__(
+        self,
+        hidden_size,
+        groups,
+        mlp_ratio=4.0,
+        adaLN_modulation_img=None,
+        adaLN_modulation_txt=None,
+        patch_prope_attention=False,
+        prope_freq_base=100.0,
+    ):
         super().__init__()
         self.hidden_size = hidden_size
         self.groups = groups
@@ -789,6 +924,16 @@ class MMDiTBlockT2I(nn.Module):
         self.norm_y1 = RMSNorm(hidden_size, eps=1e-6)
 
         self.attn = MMDiTJointAttention(hidden_size, num_heads=groups, qkv_bias=False)
+        self.patch_prope_norm = None
+        self.patch_prope_attention = None
+        if patch_prope_attention:
+            self.patch_prope_norm = RMSNorm(hidden_size, eps=1e-6)
+            self.patch_prope_attention = PatchPropeAttention(
+                hidden_size,
+                num_heads=groups,
+                qkv_bias=False,
+                freq_base=prope_freq_base,
+            )
 
         self.norm_x2 = RMSNorm(hidden_size, eps=1e-6)
         self.norm_y2 = RMSNorm(hidden_size, eps=1e-6)
@@ -811,6 +956,10 @@ class MMDiTBlockT2I(nn.Module):
         num_views=1,
         joint_views=True,
         isolate_refs=False,
+        prope_w2cs=None,
+        prope_intrinsics=None,
+        grid_height=None,
+        grid_width=None,
     ):
         # `c` is per IMAGE row, i.e. at B*V. The text stream is at B, so its modulation must be
         # fed the render rows only: b-major rows mean sample b's render is row b*V, which is
@@ -834,6 +983,25 @@ class MMDiTBlockT2I(nn.Module):
             isolate_refs,
         )
         x = x + gate_msa_x * attn_x
+        if self.patch_prope_attention is not None:
+            if not joint_views:
+                raise ValueError(
+                    "patch PRoPE attention requires joint render/reference views"
+                )
+            if prope_w2cs is None or prope_intrinsics is None:
+                raise ValueError(
+                    "patch PRoPE attention requires calibrated w2cs and "
+                    "intrinsics"
+                )
+            x = x + self.patch_prope_attention(
+                self.patch_prope_norm(x),
+                num_views,
+                prope_w2cs,
+                prope_intrinsics,
+                grid_height,
+                grid_width,
+                isolate_refs=isolate_refs,
+            )
         x = x + gate_mlp_x * self.mlp_x(apply_adaln(self.norm_x2(x), shift_mlp_x, scale_mlp_x))
         if not text_on:
             return x, None
@@ -879,6 +1047,8 @@ class PixDiT_T2I(nn.Module):
         patch_grid_fusion_gate_hidden_dim: int = 128,
         patch_grid_fusion_detach_reference: bool = False,
         patch_grid_fusion_isolate_reference: bool = True,
+        patch_prope_attention_enabled: bool = False,
+        prope_freq_base: float = 100.0,
         ref_output_enabled: bool = False,
         depth_channel_enabled: bool = False,
         depth_channel_dim: int = 1,
@@ -909,6 +1079,10 @@ class PixDiT_T2I(nn.Module):
         self.patch_grid_fusion_isolate_reference = bool(
             patch_grid_fusion_isolate_reference
         )
+        self.patch_prope_attention_enabled = bool(
+            patch_prope_attention_enabled
+        )
+        self.prope_freq_base = float(prope_freq_base)
         # Reference-output auxiliary mode: reference tokens are isolated from render/text tokens
         # (see MMDiTJointAttention), and reference pixel features can be aligned onto the render
         # grid and decoded by the shared final_layer. No parameters are added.
@@ -922,6 +1096,14 @@ class PixDiT_T2I(nn.Module):
             raise ValueError(
                 "patch-grid fusion is incompatible with embedding-level patch "
                 "correspondence pooling"
+            )
+        if (
+            self.patch_prope_attention_enabled
+            and self.patch_correspondence_enabled
+        ):
+            raise ValueError(
+                "patch PRoPE attention is incompatible with embedding-level "
+                "patch correspondence pooling"
             )
         if self.patch_grid_fusion_enabled and self.ref_output_enabled:
             raise ValueError(
@@ -958,6 +1140,8 @@ class PixDiT_T2I(nn.Module):
                 self.num_groups,
                 adaLN_modulation_img=self._shared_cond_adaln_img,
                 adaLN_modulation_txt=self._shared_cond_adaln_txt,
+                patch_prope_attention=self.patch_prope_attention_enabled,
+                prope_freq_base=self.prope_freq_base,
             )
             for _ in range(self.patch_depth)
         ])
@@ -1171,6 +1355,64 @@ class PixDiT_T2I(nn.Module):
             )
         return geometry.to(device=device, dtype=dtype)
 
+    @staticmethod
+    def _prepare_prope_cameras(
+        w2cs: torch.Tensor,
+        intrinsics: torch.Tensor,
+        model_rows: int,
+        num_views: int,
+        device,
+    ):
+        if w2cs is None or intrinsics is None:
+            raise ValueError(
+                "patch_prope_attention_enabled=True requires prope_w2cs and "
+                "prope_intrinsics"
+            )
+        if w2cs.dim() == 3:
+            w2cs = w2cs.unsqueeze(0)
+        if intrinsics.dim() == 3:
+            intrinsics = intrinsics.unsqueeze(0)
+        if w2cs.dim() != 4 or tuple(w2cs.shape[1:]) != (
+            num_views,
+            4,
+            4,
+        ):
+            raise ValueError(
+                "prope_w2cs must be [B,V,4,4], got "
+                f"{tuple(w2cs.shape)} for V={num_views}"
+            )
+        if intrinsics.dim() != 4 or tuple(intrinsics.shape[1:]) != (
+            num_views,
+            3,
+            3,
+        ):
+            raise ValueError(
+                "prope_intrinsics must be [B,V,3,3], got "
+                f"{tuple(intrinsics.shape)} for V={num_views}"
+            )
+        if w2cs.shape[0] != intrinsics.shape[0]:
+            raise ValueError("PRoPE camera tensors have different batch sizes")
+        if model_rows % num_views:
+            raise ValueError(
+                f"model rows {model_rows} are not divisible by "
+                f"num_views={num_views}"
+            )
+        model_batch = model_rows // num_views
+        camera_batch = w2cs.shape[0]
+        if model_batch % camera_batch:
+            raise ValueError(
+                f"PRoPE camera batch {camera_batch} does not divide model "
+                f"batch {model_batch}"
+            )
+        if camera_batch != model_batch:
+            repeats = model_batch // camera_batch
+            w2cs = w2cs.repeat(repeats, 1, 1, 1)
+            intrinsics = intrinsics.repeat(repeats, 1, 1, 1)
+        return (
+            w2cs.to(device=device, dtype=torch.float32),
+            intrinsics.to(device=device, dtype=torch.float32),
+        )
+
     def forward(
         self,
         x,
@@ -1183,6 +1425,8 @@ class PixDiT_T2I(nn.Module):
         patch_correspondence_indices=None,
         patch_correspondence_valid=None,
         patch_correspondence_support=None,
+        prope_w2cs=None,
+        prope_intrinsics=None,
         depth=None,
         ref_output_target=False,
     ):
@@ -1202,6 +1446,11 @@ class PixDiT_T2I(nn.Module):
             raise ValueError(
                 "patch-grid fusion is enabled but num_views has no reference row"
             )
+        if self.patch_prope_attention_enabled and num_views < 2:
+            raise ValueError(
+                "patch PRoPE attention is enabled but num_views has no "
+                "reference row"
+            )
         isolate_refs = (
             self.ref_output_enabled
             or (
@@ -1212,6 +1461,14 @@ class PixDiT_T2I(nn.Module):
         Hs = H // self.patch_size
         Ws = W // self.patch_size
         L = Hs * Ws
+        if self.patch_prope_attention_enabled:
+            prope_w2cs, prope_intrinsics = self._prepare_prope_cameras(
+                prope_w2cs,
+                prope_intrinsics,
+                B,
+                num_views,
+                x.device,
+            )
         depth = self._prepare_depth(
             depth,
             B,
@@ -1331,6 +1588,10 @@ class PixDiT_T2I(nn.Module):
                     num_views,
                     joint_views=not self.patch_correspondence_enabled,
                     isolate_refs=isolate_refs,
+                    prope_w2cs=prope_w2cs,
+                    prope_intrinsics=prope_intrinsics,
+                    grid_height=Hs,
+                    grid_width=Ws,
                 )
                 if 0 < self.repa_encoder_index == (i + 1):
                     self.last_repa_tokens = s
