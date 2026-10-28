@@ -56,6 +56,125 @@ def split_views(t: torch.Tensor, num_views: int, tokens_per_view: int) -> torch.
     )
 
 
+def view_attention_sources(
+    policy: str,
+    query_view: int,
+    num_views: int,
+    isolate_refs: bool = False,
+):
+    """Return the image views visible to one query view.
+
+    Wrapped-view policies use row order
+    ``[render, unwrapped references..., wrapped reference]``.
+    """
+    all_views = list(range(num_views))
+    if policy == "legacy":
+        if isolate_refs and query_view > 0:
+            return all_views[1:]
+        return all_views
+    if num_views < 3:
+        raise ValueError(
+            f"view attention policy {policy!r} requires a wrapped third view"
+        )
+    reference_views = list(range(1, num_views - 1))
+    wrapped_view = num_views - 1
+    if policy == "joint":
+        return all_views
+    if policy == "dual_restore":
+        if query_view == 0:
+            return [0] + reference_views
+        if query_view == wrapped_view:
+            return reference_views + [wrapped_view]
+        return reference_views
+    if policy == "render_all":
+        if query_view == 0:
+            return all_views
+        if query_view == wrapped_view:
+            return reference_views + [wrapped_view]
+        return reference_views
+    raise ValueError(f"unknown view attention policy {policy!r}")
+
+
+def apply_view_attention_policy(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    num_views: int,
+    tokens_per_view: int,
+    policy: str,
+    view_valid_mask: torch.Tensor = None,
+    isolate_refs: bool = False,
+) -> torch.Tensor:
+    """Run image-only SDPA with directional per-view visibility.
+
+    ``view_valid_mask`` is ``[B,V,L]`` and masks invalid warped patches as
+    both keys and query outputs without materializing a quadratic mask.
+    """
+    batch, _, sequence, _ = query.shape
+    expected = num_views * tokens_per_view
+    if sequence != expected or key.shape[2] != expected or value.shape[2] != expected:
+        raise ValueError(
+            f"view attention sequence must be V*L={expected}, got "
+            f"{sequence}, {key.shape[2]}, {value.shape[2]}"
+        )
+    if view_valid_mask is not None:
+        expected_mask = (batch, num_views, tokens_per_view)
+        if tuple(view_valid_mask.shape) != expected_mask:
+            raise ValueError(
+                f"view_valid_mask must be {expected_mask}, got "
+                f"{tuple(view_valid_mask.shape)}"
+            )
+        view_valid_mask = view_valid_mask.to(device=query.device, dtype=torch.bool)
+
+    outputs = []
+    for query_view in range(num_views):
+        query_start = query_view * tokens_per_view
+        query_end = query_start + tokens_per_view
+        sources = view_attention_sources(
+            policy,
+            query_view,
+            num_views,
+            isolate_refs=isolate_refs,
+        )
+        key_parts = [
+            key[
+                :,
+                :,
+                source * tokens_per_view:(source + 1) * tokens_per_view,
+            ]
+            for source in sources
+        ]
+        value_parts = [
+            value[
+                :,
+                :,
+                source * tokens_per_view:(source + 1) * tokens_per_view,
+            ]
+            for source in sources
+        ]
+        attention_mask = None
+        if view_valid_mask is not None:
+            key_valid = torch.cat(
+                [view_valid_mask[:, source] for source in sources],
+                dim=1,
+            )
+            attention_mask = key_valid[:, None, None, :]
+        output = F.scaled_dot_product_attention(
+            query[:, :, query_start:query_end],
+            torch.cat(key_parts, dim=2),
+            torch.cat(value_parts, dim=2),
+            dropout_p=0.0,
+            attn_mask=attention_mask,
+        )
+        if view_valid_mask is not None:
+            output = output * view_valid_mask[
+                :, query_view, None, :, None
+            ].to(output.dtype)
+        outputs.append(output)
+    return torch.cat(outputs, dim=2)
+
+
 class PatchGeometryEmbedder(nn.Module):
     """Project per-patch camera/depth features into the image-token space.
 
@@ -659,6 +778,8 @@ class MMDiTJointAttention(nn.Module):
             num_views: int = 1,
             joint_views: bool = True,
             isolate_refs: bool = False,
+            view_attention_policy: str = "legacy",
+            view_valid_mask: torch.Tensor = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # y is None when the text stream is disabled: the attention then runs single-stream over
         # the image tokens alone. Everything text-shaped below is skipped rather than fed zeros, so
@@ -733,7 +854,26 @@ class MMDiTJointAttention(nn.Module):
                 q_joint, k_joint, v_joint = qx, kx, vx
 
         n_txt = Ny if text_on else 0
-        if isolate_refs and num_views > 1:
+        if view_attention_policy != "legacy":
+            if text_on:
+                raise ValueError(
+                    "non-legacy view attention policies are image-only"
+                )
+            if not joint_views:
+                raise ValueError(
+                    "directional view attention requires merged views"
+                )
+            out_joint = apply_view_attention_policy(
+                q_joint,
+                k_joint,
+                v_joint,
+                num_views=num_views,
+                tokens_per_view=Nx,
+                policy=view_attention_policy,
+                view_valid_mask=view_valid_mask,
+                isolate_refs=isolate_refs,
+            )
+        elif isolate_refs and num_views > 1:
             if not joint_views:
                 raise NotImplementedError("reference isolation needs merged views")
             # Directional isolation. Token axis is [text | render | ref_1 .. ref_K]. Text and
@@ -825,6 +965,8 @@ class PatchPropeAttention(nn.Module):
         grid_height: int,
         grid_width: int,
         isolate_refs: bool = False,
+        view_attention_policy: str = "legacy",
+        view_valid_mask: torch.Tensor = None,
     ) -> torch.Tensor:
         rows, tokens_per_view, channels = x.shape
         if num_views < 2:
@@ -871,7 +1013,18 @@ class PatchPropeAttention(nn.Module):
         key_pose = self.prope.apply_to_kv(key).to(key.dtype)
         value_pose = self.prope.apply_to_kv(value).to(value.dtype)
 
-        if isolate_refs:
+        if view_attention_policy != "legacy":
+            output = apply_view_attention_policy(
+                query_pose,
+                key_pose,
+                value_pose,
+                num_views=num_views,
+                tokens_per_view=tokens_per_view,
+                policy=view_attention_policy,
+                view_valid_mask=view_valid_mask,
+                isolate_refs=isolate_refs,
+            )
+        elif isolate_refs:
             # View-major tokens are [render | ref_1 | ...]. Render queries may
             # use every view; reference queries remain reference-only.
             split = tokens_per_view
@@ -956,6 +1109,8 @@ class MMDiTBlockT2I(nn.Module):
         num_views=1,
         joint_views=True,
         isolate_refs=False,
+        view_attention_policy="legacy",
+        view_valid_mask=None,
         prope_w2cs=None,
         prope_intrinsics=None,
         grid_height=None,
@@ -981,6 +1136,8 @@ class MMDiTBlockT2I(nn.Module):
             num_views,
             joint_views,
             isolate_refs,
+            view_attention_policy,
+            view_valid_mask,
         )
         x = x + gate_msa_x * attn_x
         if self.patch_prope_attention is not None:
@@ -1001,6 +1158,8 @@ class MMDiTBlockT2I(nn.Module):
                 grid_height,
                 grid_width,
                 isolate_refs=isolate_refs,
+                view_attention_policy=view_attention_policy,
+                view_valid_mask=view_valid_mask,
             )
         x = x + gate_mlp_x * self.mlp_x(apply_adaln(self.norm_x2(x), shift_mlp_x, scale_mlp_x))
         if not text_on:
@@ -1049,6 +1208,9 @@ class PixDiT_T2I(nn.Module):
         patch_grid_fusion_isolate_reference: bool = True,
         patch_prope_attention_enabled: bool = False,
         prope_freq_base: float = 100.0,
+        wrapped_reference_view_enabled: bool = False,
+        wrapped_reference_patch_valid_fraction: float = 0.5,
+        view_attention_policy: str = "legacy",
         ref_output_enabled: bool = False,
         depth_channel_enabled: bool = False,
         depth_channel_dim: int = 1,
@@ -1083,6 +1245,13 @@ class PixDiT_T2I(nn.Module):
             patch_prope_attention_enabled
         )
         self.prope_freq_base = float(prope_freq_base)
+        self.wrapped_reference_view_enabled = bool(
+            wrapped_reference_view_enabled
+        )
+        self.wrapped_reference_patch_valid_fraction = float(
+            wrapped_reference_patch_valid_fraction
+        )
+        self.view_attention_policy = str(view_attention_policy)
         # Reference-output auxiliary mode: reference tokens are isolated from render/text tokens
         # (see MMDiTJointAttention), and reference pixel features can be aligned onto the render
         # grid and decoded by the shared final_layer. No parameters are added.
@@ -1104,6 +1273,52 @@ class PixDiT_T2I(nn.Module):
             raise ValueError(
                 "patch PRoPE attention is incompatible with embedding-level "
                 "patch correspondence pooling"
+            )
+        if self.wrapped_reference_view_enabled and self.patch_grid_fusion_enabled:
+            raise ValueError(
+                "wrapped-reference view is incompatible with patch-grid fusion"
+            )
+        if (
+            self.wrapped_reference_view_enabled
+            and self.patch_correspondence_enabled
+        ):
+            raise ValueError(
+                "wrapped-reference view is incompatible with embedding-level "
+                "patch correspondence pooling"
+            )
+        if self.wrapped_reference_view_enabled and self.ref_output_enabled:
+            raise ValueError(
+                "wrapped-reference view is incompatible with reference-output mode"
+            )
+        if self.view_attention_policy not in (
+            "legacy",
+            "dual_restore",
+            "render_all",
+            "joint",
+        ):
+            raise ValueError(
+                f"unknown view attention policy {self.view_attention_policy!r}"
+            )
+        if (
+            self.wrapped_reference_view_enabled
+            and self.view_attention_policy == "legacy"
+        ):
+            raise ValueError(
+                "wrapped-reference view requires an explicit non-legacy "
+                "view attention policy"
+            )
+        if (
+            not self.wrapped_reference_view_enabled
+            and self.view_attention_policy != "legacy"
+        ):
+            raise ValueError(
+                "non-legacy view attention policy requires wrapped-reference view"
+            )
+        if not (
+            0.0 < self.wrapped_reference_patch_valid_fraction <= 1.0
+        ):
+            raise ValueError(
+                "wrapped-reference patch-valid fraction must be in (0,1]"
             )
         if self.patch_grid_fusion_enabled and self.ref_output_enabled:
             raise ValueError(
@@ -1413,6 +1628,64 @@ class PixDiT_T2I(nn.Module):
             intrinsics.to(device=device, dtype=torch.float32),
         )
 
+    def _prepare_view_valid_mask(
+        self,
+        wrapped_validity: torch.Tensor,
+        model_rows: int,
+        num_views: int,
+        height: int,
+        width: int,
+        device,
+    ) -> torch.Tensor:
+        if wrapped_validity is None:
+            raise ValueError(
+                "wrapped-reference view requires wrapped_reference_validity"
+            )
+        if wrapped_validity.dim() == 3:
+            wrapped_validity = wrapped_validity.unsqueeze(1)
+        if wrapped_validity.dim() != 4 or wrapped_validity.shape[1] != 1:
+            raise ValueError(
+                "wrapped_reference_validity must be [B,1,H,W], got "
+                f"{tuple(wrapped_validity.shape)}"
+            )
+        if tuple(wrapped_validity.shape[-2:]) != (height, width):
+            raise ValueError(
+                "wrapped-reference validity spatial shape "
+                f"{tuple(wrapped_validity.shape[-2:])} != {(height, width)}"
+            )
+        model_batch = model_rows // num_views
+        validity_batch = wrapped_validity.shape[0]
+        if model_batch % validity_batch:
+            raise ValueError(
+                f"wrapped validity batch {validity_batch} does not divide "
+                f"model batch {model_batch}"
+            )
+        if validity_batch != model_batch:
+            wrapped_validity = wrapped_validity.repeat(
+                model_batch // validity_batch, 1, 1, 1
+            )
+        patch_fraction = F.avg_pool2d(
+            wrapped_validity.to(device=device, dtype=torch.float32),
+            kernel_size=self.patch_size,
+            stride=self.patch_size,
+        ).flatten(1)
+        # Attention can only include/exclude whole patch tokens. This threshold
+        # is therefore intentionally coarser than the exact pixel-valid mask
+        # used by the wrapped restoration loss.
+        wrapped_valid = (
+            patch_fraction
+            >= self.wrapped_reference_patch_valid_fraction
+        )
+        view_valid = torch.ones(
+            model_batch,
+            num_views,
+            patch_fraction.shape[1],
+            dtype=torch.bool,
+            device=device,
+        )
+        view_valid[:, -1] = wrapped_valid
+        return view_valid
+
     def forward(
         self,
         x,
@@ -1427,6 +1700,7 @@ class PixDiT_T2I(nn.Module):
         patch_correspondence_support=None,
         prope_w2cs=None,
         prope_intrinsics=None,
+        wrapped_reference_validity=None,
         depth=None,
         ref_output_target=False,
     ):
@@ -1451,6 +1725,11 @@ class PixDiT_T2I(nn.Module):
                 "patch PRoPE attention is enabled but num_views has no "
                 "reference row"
             )
+        if self.wrapped_reference_view_enabled and num_views != 3:
+            raise ValueError(
+                "wrapped-reference view requires exactly three model rows "
+                "(render, rank-0 reference, wrapped reference)"
+            )
         isolate_refs = (
             self.ref_output_enabled
             or (
@@ -1461,6 +1740,16 @@ class PixDiT_T2I(nn.Module):
         Hs = H // self.patch_size
         Ws = W // self.patch_size
         L = Hs * Ws
+        view_valid_mask = None
+        if self.wrapped_reference_view_enabled:
+            view_valid_mask = self._prepare_view_valid_mask(
+                wrapped_reference_validity,
+                B,
+                num_views,
+                H,
+                W,
+                x.device,
+            )
         if self.patch_prope_attention_enabled:
             prope_w2cs, prope_intrinsics = self._prepare_prope_cameras(
                 prope_w2cs,
@@ -1588,6 +1877,8 @@ class PixDiT_T2I(nn.Module):
                     num_views,
                     joint_views=not self.patch_correspondence_enabled,
                     isolate_refs=isolate_refs,
+                    view_attention_policy=self.view_attention_policy,
+                    view_valid_mask=view_valid_mask,
                     prope_w2cs=prope_w2cs,
                     prope_intrinsics=prope_intrinsics,
                     grid_height=Hs,

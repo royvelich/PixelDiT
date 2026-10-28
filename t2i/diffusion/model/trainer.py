@@ -69,6 +69,7 @@ class PixDiTTrainer(nn.Module):
         patch_correspondence_kwargs = {}
         patch_grid_fusion_kwargs = {}
         patch_prope_kwargs = {}
+        wrapped_reference_kwargs = {}
         ref_output_kwargs = {}
         depth_channel_kwargs = {}
         try:
@@ -133,6 +134,19 @@ class PixDiTTrainer(nn.Module):
                 "patch_prope_attention_enabled": True,
                 "prope_freq_base": restore_cfg.prope_freq_base,
             }
+        if (
+            restore_cfg is not None
+            and restore_cfg.wrapped_reference_view
+        ):
+            wrapped_reference_kwargs = {
+                "wrapped_reference_view_enabled": True,
+                "wrapped_reference_patch_valid_fraction": (
+                    restore_cfg.wrapped_reference_patch_valid_fraction
+                ),
+                "view_attention_policy": (
+                    restore_cfg.view_attention_policy
+                ),
+            }
         if restore_cfg is not None and restore_cfg.ref_output_target_enabled():
             ref_output_kwargs = {"ref_output_enabled": True}
         if (
@@ -168,6 +182,7 @@ class PixDiTTrainer(nn.Module):
             **patch_correspondence_kwargs,
             **patch_grid_fusion_kwargs,
             **patch_prope_kwargs,
+            **wrapped_reference_kwargs,
             **ref_output_kwargs,
             **depth_channel_kwargs,
         )
@@ -227,6 +242,11 @@ class PixDiTTrainer(nn.Module):
             if isinstance(data_info, dict)
             else None
         )
+        wrapped_reference_validity = (
+            data_info.get("wrapped_reference_validity")
+            if isinstance(data_info, dict)
+            else None
+        )
         depth = (
             data_info.get("depth")
             if isinstance(data_info, dict)
@@ -253,6 +273,7 @@ class PixDiTTrainer(nn.Module):
                 patch_correspondence_support=patch_correspondence_support,
                 prope_w2cs=prope_w2cs,
                 prope_intrinsics=prope_intrinsics,
+                wrapped_reference_validity=wrapped_reference_validity,
                 depth=depth,
                 ref_output_target=ref_output_target,
             )
@@ -287,6 +308,7 @@ class PixDiTTrainer(nn.Module):
             patch_correspondence_support=patch_correspondence_support,
             prope_w2cs=prope_w2cs,
             prope_intrinsics=prope_intrinsics,
+            wrapped_reference_validity=wrapped_reference_validity,
             depth=depth,
             ref_output_target=ref_output_target,
         )
