@@ -67,6 +67,7 @@ class PixDiTTrainer(nn.Module):
         pit_adaln_post_modulation = bool(extra.get("pit_adaln_post_modulation", False))
         patch_geometry_kwargs = {}
         patch_correspondence_kwargs = {}
+        patch_grid_fusion_kwargs = {}
         ref_output_kwargs = {}
         depth_channel_kwargs = {}
         try:
@@ -96,6 +97,31 @@ class PixDiTTrainer(nn.Module):
                 ),
                 "patch_correspondence_include_render": (
                     restore_cfg.patch_correspondence_include_render
+                ),
+            }
+        if restore_cfg is not None and restore_cfg.patch_grid_fusion:
+            patch_grid_fusion_kwargs = {
+                "patch_grid_fusion_enabled": True,
+                "patch_grid_fusion_block": (
+                    restore_cfg.patch_grid_fusion_block
+                ),
+                "patch_grid_fusion_neighborhood": (
+                    restore_cfg.patch_grid_fusion_neighborhood
+                ),
+                "patch_grid_fusion_neighborhood_mode": (
+                    restore_cfg.patch_grid_fusion_neighborhood_mode
+                ),
+                "patch_grid_fusion_mode": (
+                    restore_cfg.patch_grid_fusion_mode
+                ),
+                "patch_grid_fusion_gate_hidden_dim": (
+                    restore_cfg.patch_grid_fusion_gate_hidden_dim
+                ),
+                "patch_grid_fusion_detach_reference": (
+                    restore_cfg.patch_grid_fusion_detach_reference
+                ),
+                "patch_grid_fusion_isolate_reference": (
+                    restore_cfg.patch_grid_fusion_isolate_reference
                 ),
             }
         if restore_cfg is not None and restore_cfg.ref_output_target_enabled():
@@ -131,6 +157,7 @@ class PixDiTTrainer(nn.Module):
             pit_adaln_post_modulation=pit_adaln_post_modulation,
             **patch_geometry_kwargs,
             **patch_correspondence_kwargs,
+            **patch_grid_fusion_kwargs,
             **ref_output_kwargs,
             **depth_channel_kwargs,
         )
@@ -270,11 +297,13 @@ class PixDiTTrainer(nn.Module):
         return self._with_ref_output({"x": out, "repa_loss": repa_loss})
 
     def _with_ref_output(self, result):
-        """Attach the aligned-reference decode only when the core produced one (default-off keeps
-        the returned dict byte-for-byte what upstream returns)."""
+        """Attach optional core diagnostics/auxiliaries without changing the velocity output."""
         ref_output = getattr(self.core, "last_ref_output", None)
         if ref_output is not None:
             result["ref_output"] = ref_output
+        patch_grid = getattr(self.core, "last_patch_grid_fusion", None)
+        if patch_grid is not None:
+            result["patch_grid_fusion"] = patch_grid
         return result
 
     def forward_with_dpmsolver(self, x, timestep, y=None, mask=None, **kwargs):

@@ -157,6 +157,306 @@ def align_reference_features(
     return aligned.reshape(batch, tokens, *feature_shape), coverage
 
 
+class PatchGridReferenceFusion(nn.Module):
+    """Align reference states after a patch block, then fuse only the render grid.
+
+    The GS correspondence first maps reference tokens onto the target/render patch
+    grid.  An optional target-grid ``k x k`` aggregation then lets each render cell
+    use nearby aligned cells.  This neighborhood is deliberately separate from the
+    source-grid candidate neighborhood stored in the correspondence tensor.
+    """
+
+    NEIGHBORHOOD_MODES = {"center", "best_support", "support_mean"}
+    FUSION_MODES = {"transplant", "residual", "gated_residual", "pool"}
+
+    def __init__(
+        self,
+        hidden_size: int,
+        neighborhood: int = 1,
+        neighborhood_mode: str = "center",
+        fusion_mode: str = "transplant",
+        gate_hidden_dim: int = 128,
+        detach_reference: bool = False,
+    ):
+        super().__init__()
+        if neighborhood < 1 or neighborhood % 2 == 0:
+            raise ValueError("patch-grid neighborhood must be a positive odd integer")
+        if neighborhood_mode not in self.NEIGHBORHOOD_MODES:
+            raise ValueError(
+                "patch-grid neighborhood mode must be "
+                f"{'|'.join(sorted(self.NEIGHBORHOOD_MODES))}, got "
+                f"{neighborhood_mode!r}"
+            )
+        if fusion_mode not in self.FUSION_MODES:
+            raise ValueError(
+                "patch-grid fusion mode must be "
+                f"{'|'.join(sorted(self.FUSION_MODES))}, got {fusion_mode!r}"
+            )
+        if gate_hidden_dim < 1:
+            raise ValueError("patch-grid gate_hidden_dim must be >= 1")
+        self.hidden_size = int(hidden_size)
+        self.neighborhood = int(neighborhood)
+        self.neighborhood_mode = neighborhood_mode
+        self.fusion_mode = fusion_mode
+        self.detach_reference = bool(detach_reference)
+        self.last_diagnostics = None
+
+        self.render_norm = None
+        self.reference_norm = None
+        self.reference_projection = None
+        self.gate_mlp = None
+        if self.fusion_mode == "gated_residual":
+            self.render_norm = RMSNorm(self.hidden_size)
+            self.reference_norm = RMSNorm(self.hidden_size)
+            self.reference_projection = nn.Linear(
+                self.hidden_size, self.hidden_size, bias=False
+            )
+            self.gate_mlp = nn.Sequential(
+                nn.Linear(2 * self.hidden_size + 1, int(gate_hidden_dim)),
+                nn.SiLU(),
+                nn.Linear(int(gate_hidden_dim), 1),
+            )
+            # The pretrained model is exactly unchanged at step zero. The
+            # projection receives a gradient immediately (the initial gate is
+            # 0.5); gate parameters begin learning after the projection moves.
+            nn.init.zeros_(self.reference_projection.weight)
+            nn.init.zeros_(self.gate_mlp[-1].weight)
+            nn.init.zeros_(self.gate_mlp[-1].bias)
+
+    @staticmethod
+    def _prepare(
+        tensor: torch.Tensor,
+        *,
+        samples: int,
+        num_refs: int,
+        token_count: int,
+        name: str,
+    ) -> torch.Tensor:
+        if tensor.dim() != 4:
+            raise ValueError(f"{name} must be [B,K,L,S], got {tuple(tensor.shape)}")
+        if tensor.shape[1] != num_refs or tensor.shape[2] != token_count:
+            raise ValueError(
+                f"{name} expected [B,{num_refs},{token_count},S], got "
+                f"{tuple(tensor.shape)}"
+            )
+        if samples % tensor.shape[0]:
+            raise ValueError(
+                f"{name} batch {tensor.shape[0]} does not divide model samples {samples}"
+            )
+        if tensor.shape[0] != samples:
+            tensor = tensor.repeat(samples // tensor.shape[0], 1, 1, 1)
+        return tensor
+
+    def _aggregate_target_neighborhood(
+        self,
+        aligned: torch.Tensor,
+        aligned_support: torch.Tensor,
+        grid_height: int,
+        grid_width: int,
+    ):
+        samples, token_count, hidden_size = aligned.shape
+        if token_count != grid_height * grid_width:
+            raise ValueError(
+                f"patch-grid token count {token_count} != "
+                f"{grid_height} * {grid_width}"
+            )
+        if self.neighborhood_mode == "center" or self.neighborhood == 1:
+            return aligned, aligned_support, None
+
+        kernel = self.neighborhood
+        feature_windows = F.unfold(
+            aligned.transpose(1, 2).reshape(
+                samples, hidden_size, grid_height, grid_width
+            ),
+            kernel_size=kernel,
+            padding=kernel // 2,
+        )
+        feature_windows = feature_windows.view(
+            samples, hidden_size, kernel * kernel, token_count
+        ).permute(0, 3, 2, 1)
+        support_windows = F.unfold(
+            aligned_support.reshape(
+                samples, 1, grid_height, grid_width
+            ),
+            kernel_size=kernel,
+            padding=kernel // 2,
+        ).transpose(1, 2)
+
+        if self.neighborhood_mode == "best_support":
+            candidate_support, selected_slot = support_windows.max(dim=-1)
+            candidate = torch.gather(
+                feature_windows,
+                2,
+                selected_slot[..., None, None].expand(
+                    -1, -1, 1, hidden_size
+                ),
+            ).squeeze(2)
+            candidate = torch.where(
+                candidate_support[..., None] > 0,
+                candidate,
+                torch.zeros_like(candidate),
+            )
+            return candidate, candidate_support, selected_slot
+
+        candidate_support = support_windows.sum(dim=-1)
+        candidate = (
+            feature_windows * support_windows[..., None]
+        ).sum(dim=2) / candidate_support.clamp_min(1e-12)[..., None]
+        candidate = torch.where(
+            candidate_support[..., None] > 0,
+            candidate,
+            torch.zeros_like(candidate),
+        )
+        return candidate, candidate_support, None
+
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        *,
+        indices: torch.Tensor,
+        valid: torch.Tensor,
+        support: torch.Tensor,
+        num_views: int,
+        grid_height: int,
+        grid_width: int,
+    ) -> torch.Tensor:
+        if num_views < 2:
+            raise ValueError("patch-grid fusion requires at least one reference view")
+        if tokens.dim() != 3 or tokens.shape[0] % num_views:
+            raise ValueError(
+                f"tokens must be [B*V,L,D] divisible by V={num_views}"
+            )
+        samples = tokens.shape[0] // num_views
+        num_refs = num_views - 1
+        token_count, hidden_size = tokens.shape[1:]
+        if hidden_size != self.hidden_size:
+            raise ValueError(
+                f"patch-grid token width {hidden_size} != configured {self.hidden_size}"
+            )
+        indices = self._prepare(
+            indices,
+            samples=samples,
+            num_refs=num_refs,
+            token_count=token_count,
+            name="patch_correspondence_indices",
+        ).to(device=tokens.device, dtype=torch.long)
+        valid = self._prepare(
+            valid,
+            samples=samples,
+            num_refs=num_refs,
+            token_count=token_count,
+            name="patch_correspondence_valid",
+        ).to(device=tokens.device, dtype=torch.bool)
+        support = self._prepare(
+            support,
+            samples=samples,
+            num_refs=num_refs,
+            token_count=token_count,
+            name="patch_correspondence_support",
+        ).to(device=tokens.device)
+
+        views = tokens.view(samples, num_views, token_count, hidden_size)
+        render = views[:, 0]
+        references = views[:, 1:]
+        if self.detach_reference:
+            references = references.detach()
+        aligned, aligned_coverage = align_reference_features(
+            references, indices, valid, support
+        )
+        aligned = aligned.to(dtype=tokens.dtype)
+        aligned_support = (
+            support.float() * valid.to(torch.float32)
+        ).sum(dim=(1, 3))
+        aligned_support = torch.where(
+            aligned_coverage, aligned_support, torch.zeros_like(aligned_support)
+        )
+        candidate, candidate_support, selected_slot = (
+            self._aggregate_target_neighborhood(
+                aligned,
+                aligned_support,
+                grid_height,
+                grid_width,
+            )
+        )
+        candidate = candidate.to(dtype=tokens.dtype)
+        candidate_valid = candidate_support > 0
+        valid_mask = candidate_valid[..., None]
+        gate = None
+
+        if self.fusion_mode == "transplant":
+            fused = torch.where(valid_mask, candidate, render)
+        elif self.fusion_mode == "residual":
+            fused = torch.where(valid_mask, render + candidate, render)
+        elif self.fusion_mode == "pool":
+            fused = torch.where(valid_mask, 0.5 * (render + candidate), render)
+        else:
+            confidence = torch.log1p(candidate_support)
+            confidence = confidence / confidence.amax(
+                dim=1, keepdim=True
+            ).clamp_min(1e-12)
+            gate = torch.sigmoid(
+                self.gate_mlp(
+                    torch.cat(
+                        [
+                            self.render_norm(render),
+                            self.reference_norm(candidate),
+                            confidence[..., None].to(tokens.dtype),
+                        ],
+                        dim=-1,
+                    )
+                )
+            )
+            update = self.reference_projection(
+                self.reference_norm(candidate)
+            )
+            fused = render + valid_mask.to(tokens.dtype) * gate * update
+
+        output = views.clone()
+        output[:, 0] = fused
+        self.last_diagnostics = {
+            "aligned_coverage": aligned_coverage.detach().view(
+                samples, grid_height, grid_width
+            ),
+            "aligned_support": aligned_support.detach().view(
+                samples, grid_height, grid_width
+            ),
+            "candidate_coverage": candidate_valid.detach().view(
+                samples, grid_height, grid_width
+            ),
+            "candidate_support": candidate_support.detach().view(
+                samples, grid_height, grid_width
+            ),
+            "gate": (
+                gate.detach().view(samples, grid_height, grid_width)
+                if gate is not None
+                else None
+            ),
+            "selected_slot": (
+                selected_slot.detach().view(
+                    samples, grid_height, grid_width
+                )
+                if selected_slot is not None
+                else None
+            ),
+            "reference_projection_weight_norm": (
+                self.reference_projection.weight.detach().float().norm()
+                if self.reference_projection is not None
+                else None
+            ),
+            "gate_output_weight_norm": (
+                self.gate_mlp[-1].weight.detach().float().norm()
+                if self.gate_mlp is not None
+                else None
+            ),
+            "gate_output_bias_mean": (
+                self.gate_mlp[-1].bias.detach().float().mean()
+                if self.gate_mlp is not None
+                else None
+            ),
+        }
+        return output.reshape_as(tokens)
+
+
 class PatchCorrespondenceFusion(nn.Module):
     """Fuse reference patch embeddings into render-aligned patch tokens.
 
@@ -571,6 +871,14 @@ class PixDiT_T2I(nn.Module):
         patch_correspondence_fusion: str = "residual_mean",
         patch_correspondence_weighting: str = "support",
         patch_correspondence_include_render: bool = True,
+        patch_grid_fusion_enabled: bool = False,
+        patch_grid_fusion_block: int = 14,
+        patch_grid_fusion_neighborhood: int = 1,
+        patch_grid_fusion_neighborhood_mode: str = "center",
+        patch_grid_fusion_mode: str = "transplant",
+        patch_grid_fusion_gate_hidden_dim: int = 128,
+        patch_grid_fusion_detach_reference: bool = False,
+        patch_grid_fusion_isolate_reference: bool = True,
         ref_output_enabled: bool = False,
         depth_channel_enabled: bool = False,
         depth_channel_dim: int = 1,
@@ -596,6 +904,11 @@ class PixDiT_T2I(nn.Module):
         self.patch_correspondence_enabled = bool(
             patch_correspondence_enabled
         )
+        self.patch_grid_fusion_enabled = bool(patch_grid_fusion_enabled)
+        self.patch_grid_fusion_block = int(patch_grid_fusion_block)
+        self.patch_grid_fusion_isolate_reference = bool(
+            patch_grid_fusion_isolate_reference
+        )
         # Reference-output auxiliary mode: reference tokens are isolated from render/text tokens
         # (see MMDiTJointAttention), and reference pixel features can be aligned onto the render
         # grid and decoded by the shared final_layer. No parameters are added.
@@ -605,7 +918,24 @@ class PixDiT_T2I(nn.Module):
                 "ref_output_enabled is incompatible with embedding-level patch correspondence "
                 "fusion (it needs the merged cross-view attention)"
             )
+        if self.patch_grid_fusion_enabled and self.patch_correspondence_enabled:
+            raise ValueError(
+                "patch-grid fusion is incompatible with embedding-level patch "
+                "correspondence pooling"
+            )
+        if self.patch_grid_fusion_enabled and self.ref_output_enabled:
+            raise ValueError(
+                "patch-grid fusion is incompatible with the auxiliary reference-output target"
+            )
+        if self.patch_grid_fusion_enabled and not (
+            1 <= self.patch_grid_fusion_block <= self.patch_depth
+        ):
+            raise ValueError(
+                "patch_grid_fusion_block must be in "
+                f"[1,{self.patch_depth}], got {self.patch_grid_fusion_block}"
+            )
         self.last_ref_output = None
+        self.last_patch_grid_fusion = None
         self.depth_channel_enabled = bool(depth_channel_enabled)
         self.depth_channel_dim = int(depth_channel_dim)
         if self.depth_channel_enabled and self.depth_channel_dim < 1:
@@ -669,6 +999,17 @@ class PixDiT_T2I(nn.Module):
                 mode=patch_correspondence_fusion,
                 weighting=patch_correspondence_weighting,
                 include_render=patch_correspondence_include_render,
+            )
+
+        self.patch_grid_fusion = None
+        if self.patch_grid_fusion_enabled:
+            self.patch_grid_fusion = PatchGridReferenceFusion(
+                self.hidden_size,
+                neighborhood=patch_grid_fusion_neighborhood,
+                neighborhood_mode=patch_grid_fusion_neighborhood_mode,
+                fusion_mode=patch_grid_fusion_mode,
+                gate_hidden_dim=patch_grid_fusion_gate_hidden_dim,
+                detach_reference=patch_grid_fusion_detach_reference,
             )
 
         # Algebraically this is a projection of concatenated RGBD, split into the pretrained RGB
@@ -856,7 +1197,18 @@ class PixDiT_T2I(nn.Module):
         """
         B, _, H, W = x.shape          # B here is B*V: one row per (sample, view)
         self.last_ref_output = None
-        isolate_refs = self.ref_output_enabled and num_views > 1
+        self.last_patch_grid_fusion = None
+        if self.patch_grid_fusion_enabled and num_views < 2:
+            raise ValueError(
+                "patch-grid fusion is enabled but num_views has no reference row"
+            )
+        isolate_refs = (
+            self.ref_output_enabled
+            or (
+                self.patch_grid_fusion_enabled
+                and self.patch_grid_fusion_isolate_reference
+            )
+        ) and num_views > 1
         Hs = H // self.patch_size
         Ws = W // self.patch_size
         L = Hs * Ws
@@ -982,7 +1334,37 @@ class PixDiT_T2I(nn.Module):
                 )
                 if 0 < self.repa_encoder_index == (i + 1):
                     self.last_repa_tokens = s
+                if (
+                    self.patch_grid_fusion is not None
+                    and self.patch_grid_fusion_block == (i + 1)
+                ):
+                    supplied = (
+                        patch_correspondence_indices is not None,
+                        patch_correspondence_valid is not None,
+                        patch_correspondence_support is not None,
+                    )
+                    if not all(supplied):
+                        raise ValueError(
+                            "patch-grid fusion requires correspondence indices, "
+                            "valid, and support tensors"
+                        )
+                    s = self.patch_grid_fusion(
+                        s,
+                        indices=patch_correspondence_indices,
+                        valid=patch_correspondence_valid,
+                        support=patch_correspondence_support,
+                        num_views=num_views,
+                        grid_height=Hs,
+                        grid_width=Ws,
+                    )
+                    self.last_patch_grid_fusion = (
+                        self.patch_grid_fusion.last_diagnostics
+                    )
             s = torch.nn.functional.silu(t_emb + s)
+        elif self.patch_grid_fusion is not None:
+            raise ValueError(
+                "patch-grid fusion requires internally computed patch tokens (s=None)"
+            )
         if not (0 < self.repa_encoder_index <= self.patch_depth):
             self.last_repa_tokens = s
 
