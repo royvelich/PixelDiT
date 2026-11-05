@@ -170,6 +170,12 @@ class PixDiTTrainer(nn.Module):
                 "patch_render_query_detach_source": (
                     restore_cfg.patch_render_query_detach_source
                 ),
+                "patch_render_state_update": (
+                    restore_cfg.patch_render_state_update
+                ),
+                "patch_render_state_detach_source": (
+                    restore_cfg.patch_render_state_detach_source
+                ),
                 "wrapped_reference_query_mask": (
                     restore_cfg.wrapped_reference_query_mask
                 ),

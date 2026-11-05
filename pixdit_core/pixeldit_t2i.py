@@ -2740,6 +2740,65 @@ class MMDiTBlockT2I(nn.Module):
             )
         return tuple(outputs), tuple(masks)
 
+    @staticmethod
+    def _hard_replace_dense_render_state(
+        updated,
+        source,
+        projection,
+        num_views,
+        wrapped_valid_mask,
+        detach_source=False,
+    ):
+        if num_views != 3 or updated.shape[0] % num_views:
+            raise ValueError(
+                "hard wrapped-state replacement requires exactly three views"
+            )
+        batch = updated.shape[0] // num_views
+        expected = (batch, updated.shape[1])
+        if wrapped_valid_mask is None or tuple(
+            wrapped_valid_mask.shape
+        ) != expected:
+            actual = (
+                None
+                if wrapped_valid_mask is None
+                else tuple(wrapped_valid_mask.shape)
+            )
+            raise ValueError(
+                "hard wrapped-state replacement validity must be "
+                f"{expected}, got {actual}"
+            )
+        valid = wrapped_valid_mask.to(
+            device=updated.device,
+            dtype=torch.bool,
+        )
+        source_views = source.reshape(
+            batch,
+            num_views,
+            source.shape[1],
+            source.shape[2],
+        )
+        wrapped_source = source_views[:, -1]
+        if detach_source:
+            wrapped_source = wrapped_source.detach()
+        # Invalid wrapped tokens must not enter the projection: torch.where can
+        # otherwise retain NaNs from the unselected branch in backward.
+        wrapped_safe = torch.where(
+            valid.unsqueeze(-1),
+            wrapped_source,
+            torch.zeros_like(wrapped_source),
+        )
+        replacement = projection(wrapped_safe)
+        updated_views = updated.reshape_as(source_views)
+        render = torch.where(
+            valid.unsqueeze(-1),
+            replacement,
+            updated_views[:, 0],
+        )
+        return torch.cat(
+            [render.unsqueeze(1), updated_views[:, 1:]],
+            dim=1,
+        ).reshape_as(updated)
+
     def forward(
         self,
         x,
@@ -2764,6 +2823,9 @@ class MMDiTBlockT2I(nn.Module):
         local_attention_logit_bias=0.0,
         render_query_from_wrapped=False,
         wrapped_render_query_valid_mask=None,
+        render_state_update="residual",
+        render_state_projection=None,
+        render_state_detach_source=False,
         prope_w2cs=None,
         prope_intrinsics=None,
         grid_height=None,
@@ -2778,6 +2840,7 @@ class MMDiTBlockT2I(nn.Module):
             c_txt = c if num_views == 1 else c[::num_views]
             shift_msa_y, scale_msa_y, gate_msa_y, shift_mlp_y, scale_mlp_y, gate_mlp_y = self.adaLN_modulation_txt(c_txt).chunk(6, dim=-1)
 
+        residual_source_x = x
         x_norm = apply_adaln(self.norm_x1(x), shift_msa_x, scale_msa_x)
         y_norm = apply_adaln(self.norm_y1(y), shift_msa_y, scale_msa_y) if text_on else None
         render_query_x = None
@@ -2817,6 +2880,23 @@ class MMDiTBlockT2I(nn.Module):
             render_query_mask,
         )
         x = x + gate_msa_x * attn_x
+        if render_state_update == "hard_replace_wrapped_valid":
+            if render_state_projection is None:
+                raise ValueError(
+                    "hard wrapped-state replacement requires a projection"
+                )
+            x = self._hard_replace_dense_render_state(
+                x,
+                residual_source_x,
+                render_state_projection,
+                num_views,
+                wrapped_render_query_valid_mask,
+                detach_source=render_state_detach_source,
+            )
+        elif render_state_update != "residual":
+            raise ValueError(
+                f"unknown render state update {render_state_update!r}"
+            )
         if self.patch_prope_attention is not None:
             if not joint_views:
                 raise ValueError(
@@ -2867,6 +2947,9 @@ class MMDiTBlockT2I(nn.Module):
         local_neighbourhood=3,
         local_attention_logit_bias=0.0,
         render_query_from_wrapped=False,
+        render_state_update="residual",
+        render_state_projection=None,
+        render_state_detach_source=False,
     ):
         """Patch block for image-only, per-rank batch-one ragged views."""
         if len(x_views) != conditions.shape[0]:
@@ -2914,7 +2997,8 @@ class MMDiTBlockT2I(nn.Module):
             render_query_x=render_query_x,
             render_query_mask=render_query_mask,
         )
-        outputs = []
+        residual_sources = tuple(x_views)
+        attention_updated = []
         for view, attention_output, modulation in zip(
             x_views,
             attention,
@@ -2929,6 +3013,36 @@ class MMDiTBlockT2I(nn.Module):
                 gate_mlp,
             ) = modulation
             view = view + gate_msa * attention_output
+            attention_updated.append((
+                view,
+                shift_mlp,
+                scale_mlp,
+                gate_mlp,
+            ))
+        if render_state_update == "hard_replace_wrapped_valid":
+            if render_state_projection is None:
+                raise ValueError(
+                    "hard wrapped-state replacement requires a projection"
+                )
+            wrapped_indices = view_token_indices[-1]
+            wrapped_source = residual_sources[-1]
+            if render_state_detach_source:
+                wrapped_source = wrapped_source.detach()
+            render = attention_updated[0][0].index_copy(
+                1,
+                wrapped_indices,
+                render_state_projection(wrapped_source),
+            )
+            attention_updated[0] = (
+                render,
+                *attention_updated[0][1:],
+            )
+        elif render_state_update != "residual":
+            raise ValueError(
+                f"unknown render state update {render_state_update!r}"
+            )
+        outputs = []
+        for view, shift_mlp, scale_mlp, gate_mlp in attention_updated:
             view = view + gate_mlp * self.mlp_x(
                 apply_adaln(
                     self.norm_x2(view),
@@ -2961,6 +3075,9 @@ class MMDiTBlockT2I(nn.Module):
         local_neighbourhood=3,
         local_attention_logit_bias=0.0,
         render_query_from_wrapped=False,
+        render_state_update="residual",
+        render_state_projection=None,
+        render_state_detach_source=False,
     ) -> torch.Tensor:
         """Patch block for batch-aware packed ragged image views."""
         if x.dim() != 2:
@@ -2982,6 +3099,7 @@ class MMDiTBlockT2I(nn.Module):
             scale_mlp,
             gate_mlp,
         ) = packed_modulation
+        residual_source_x = x
         normalized = apply_adaln(
             self.norm_x1(x),
             shift_msa,
@@ -3021,6 +3139,46 @@ class MMDiTBlockT2I(nn.Module):
             render_query_mask=render_query_mask,
         )
         x = x + gate_msa * attention
+        if render_state_update == "hard_replace_wrapped_valid":
+            if render_state_projection is None:
+                raise ValueError(
+                    "hard wrapped-state replacement requires a projection"
+                )
+            replacements = []
+            cursor = 0
+            for sample_index, lengths in enumerate(view_lengths):
+                render_length, reference_length, wrapped_length = (
+                    int(length) for length in lengths
+                )
+                render_slice = slice(cursor, cursor + render_length)
+                cursor += render_length
+                cursor += reference_length
+                wrapped_slice = slice(cursor, cursor + wrapped_length)
+                cursor += wrapped_length
+                wrapped_indices = view_token_indices[sample_index][-1]
+                wrapped_source = residual_source_x[wrapped_slice]
+                if render_state_detach_source:
+                    wrapped_source = wrapped_source.detach()
+                replacements.append((
+                    render_slice,
+                    wrapped_indices,
+                    render_state_projection(wrapped_source),
+                ))
+            if cursor != x.shape[0]:
+                raise ValueError(
+                    "packed wrapped-state layout does not cover every token"
+                )
+            x = x.clone()
+            for render_slice, wrapped_indices, replacement in replacements:
+                x[render_slice] = x[render_slice].index_copy(
+                    0,
+                    wrapped_indices,
+                    replacement,
+                )
+        elif render_state_update != "residual":
+            raise ValueError(
+                f"unknown render state update {render_state_update!r}"
+            )
         x = x + gate_mlp * self.mlp_x(
             apply_adaln(self.norm_x2(x), shift_mlp, scale_mlp)
         )
@@ -3073,6 +3231,8 @@ class PixDiT_T2I(nn.Module):
         wrapped_reference_patch_valid_fraction: float = 0.5,
         patch_render_query_source: str = "render",
         patch_render_query_detach_source: bool = False,
+        patch_render_state_update: str = "residual",
+        patch_render_state_detach_source: bool = False,
         wrapped_reference_query_mask: str = "valid_only",
         wrapped_reference_key_mask: str = "valid_only",
         wrapped_reference_sparse_tokens: bool = False,
@@ -3149,6 +3309,12 @@ class PixDiT_T2I(nn.Module):
         ).lower()
         self.patch_render_query_detach_source = bool(
             patch_render_query_detach_source
+        )
+        self.patch_render_state_update = str(
+            patch_render_state_update
+        ).lower()
+        self.patch_render_state_detach_source = bool(
+            patch_render_state_detach_source
         )
         self.wrapped_reference_query_mask = str(
             wrapped_reference_query_mask
@@ -3355,6 +3521,32 @@ class PixDiT_T2I(nn.Module):
                 "patch render query source detachment requires "
                 "wrapped_valid or wrapped_fixed_valid"
             )
+        if self.patch_render_state_update not in (
+            "residual",
+            "hard_replace_wrapped_valid",
+        ):
+            raise ValueError(
+                "patch render state update must be "
+                "residual|hard_replace_wrapped_valid, got "
+                f"{self.patch_render_state_update!r}"
+            )
+        if (
+            self.patch_render_state_update
+            == "hard_replace_wrapped_valid"
+            and not self.wrapped_reference_view_enabled
+        ):
+            raise ValueError(
+                "hard wrapped-state replacement requires "
+                "wrapped-reference view"
+            )
+        if (
+            self.patch_render_state_detach_source
+            and self.patch_render_state_update == "residual"
+        ):
+            raise ValueError(
+                "patch render state source detachment requires "
+                "hard_replace_wrapped_valid"
+            )
         for name, value in (
             (
                 "wrapped_reference_query_mask",
@@ -3538,6 +3730,17 @@ class PixDiT_T2I(nn.Module):
             )
             for _ in range(self.patch_depth)
         ])
+        self.patch_render_state_projection = None
+        if (
+            self.patch_render_state_update
+            == "hard_replace_wrapped_valid"
+        ):
+            self.patch_render_state_projection = nn.Linear(
+                self.hidden_size,
+                self.hidden_size,
+            )
+            nn.init.eye_(self.patch_render_state_projection.weight)
+            nn.init.zeros_(self.patch_render_state_projection.bias)
         self.patch_skip_router = None
         if self.patch_skip_enabled:
             self.patch_skip_router = PatchSkipRouter(
@@ -4239,6 +4442,13 @@ class PixDiT_T2I(nn.Module):
                     self.patch_render_query_source
                     in ("wrapped_valid", "wrapped_fixed_valid")
                 ),
+                render_state_update=self.patch_render_state_update,
+                render_state_projection=(
+                    self.patch_render_state_projection
+                ),
+                render_state_detach_source=(
+                    self.patch_render_state_detach_source
+                ),
             )
             if self.repa_encoder_index == block_number:
                 self.last_repa_tokens = (
@@ -4567,6 +4777,13 @@ class PixDiT_T2I(nn.Module):
                 render_query_from_wrapped=(
                     self.patch_render_query_source
                     in ("wrapped_valid", "wrapped_fixed_valid")
+                ),
+                render_state_update=self.patch_render_state_update,
+                render_state_projection=(
+                    self.patch_render_state_projection
+                ),
+                render_state_detach_source=(
+                    self.patch_render_state_detach_source
                 ),
             )
             if self.repa_encoder_index == block_number:
@@ -5080,6 +5297,13 @@ class PixDiT_T2I(nn.Module):
                         geometric_view_valid_mask[:, -1]
                         if geometric_view_valid_mask is not None
                         else None
+                    ),
+                    render_state_update=self.patch_render_state_update,
+                    render_state_projection=(
+                        self.patch_render_state_projection
+                    ),
+                    render_state_detach_source=(
+                        self.patch_render_state_detach_source
                     ),
                     prope_w2cs=prope_w2cs,
                     prope_intrinsics=prope_intrinsics,
