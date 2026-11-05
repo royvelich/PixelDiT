@@ -175,6 +175,138 @@ def apply_rotary_emb(
     return xq_out.type_as(xq), xk_out.type_as(xk)
 
 
+def packed_variable_length_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    *,
+    backend: str,
+) -> torch.Tensor:
+    """Attention over packed independent variable-length sequences.
+
+    ``query``, ``key`` and ``value`` use ``[total_tokens, heads, head_dim]``.
+    Cumulative lengths delimit samples, so tokens from different samples can
+    never interact. ``sdpa`` is the portable reference implementation;
+    ``flash`` uses PyTorch's built-in CUDA varlen Flash Attention operator.
+    """
+    backend = str(backend).lower()
+    if backend not in {"sdpa", "flash"}:
+        raise ValueError(
+            "packed attention backend must be sdpa|flash, got "
+            f"{backend!r}"
+        )
+    if query.dim() != 3 or key.dim() != 3 or value.dim() != 3:
+        raise ValueError("packed q/k/v must be [tokens,heads,head_dim]")
+    if key.shape != value.shape:
+        raise ValueError(
+            f"packed key/value shapes differ: {key.shape} vs {value.shape}"
+        )
+    if query.shape[1:] != key.shape[1:]:
+        raise ValueError(
+            "packed query and key must have equal head dimensions, got "
+            f"{query.shape[1:]} vs {key.shape[1:]}"
+        )
+    for name, cumulative, total in (
+        ("cu_seqlens_q", cu_seqlens_q, query.shape[0]),
+        ("cu_seqlens_k", cu_seqlens_k, key.shape[0]),
+    ):
+        if cumulative.dim() != 1 or cumulative.numel() < 2:
+            raise ValueError(f"{name} must be a one-dimensional prefix sum")
+        # Avoid synchronizing CUDA in the hot path. CPU/reference execution
+        # still performs the stronger boundary check.
+        if not cumulative.is_cuda and (
+            int(cumulative[0]) != 0 or int(cumulative[-1]) != total
+        ):
+            raise ValueError(
+                f"{name} must start at zero and end at {total}"
+            )
+    if cu_seqlens_q.numel() != cu_seqlens_k.numel():
+        raise ValueError("query/key cumulative lengths need equal batch size")
+
+    if backend == "flash":
+        if not query.is_cuda:
+            raise RuntimeError(
+                "packed Flash Attention requires CUDA tensors; select "
+                "backend='sdpa' for CPU execution"
+            )
+        output_dtype = query.dtype
+        flash_dtypes = (torch.float16, torch.bfloat16)
+        if (
+            query.dtype == key.dtype == value.dtype
+            and query.dtype in flash_dtypes
+        ):
+            flash_dtype = query.dtype
+        else:
+            flash_dtype = None
+            try:
+                if torch.is_autocast_enabled(query.device.type):
+                    flash_dtype = torch.get_autocast_dtype(
+                        query.device.type
+                    )
+            except (AttributeError, TypeError):
+                pass
+            if flash_dtype not in flash_dtypes:
+                flash_dtype = (
+                    torch.bfloat16
+                    if torch.cuda.is_bf16_supported()
+                    else torch.float16
+                )
+        flash_query = query.to(dtype=flash_dtype).contiguous()
+        flash_key = key.to(dtype=flash_dtype).contiguous()
+        flash_value = value.to(dtype=flash_dtype).contiguous()
+        flash_op = getattr(
+            getattr(torch.ops, "aten", None),
+            "_flash_attention_forward",
+            None,
+        )
+        if flash_op is None:
+            raise RuntimeError(
+                "this PyTorch build does not expose CUDA varlen Flash "
+                "Attention; select backend='sdpa'"
+            )
+        result = flash_op(
+            flash_query,
+            flash_key,
+            flash_value,
+            cu_seqlens_q.to(device=query.device, dtype=torch.int32),
+            cu_seqlens_k.to(device=query.device, dtype=torch.int32),
+            int(max_seqlen_q),
+            int(max_seqlen_k),
+            0.0,
+            False,
+            False,
+        )
+        return result[0].to(dtype=output_dtype)
+
+    q_bounds = cu_seqlens_q.detach().cpu().tolist()
+    k_bounds = cu_seqlens_k.detach().cpu().tolist()
+    outputs = []
+    for index in range(len(q_bounds) - 1):
+        q_start, q_end = q_bounds[index:index + 2]
+        k_start, k_end = k_bounds[index:index + 2]
+        q_part = query[q_start:q_end]
+        if q_end == q_start:
+            outputs.append(q_part)
+            continue
+        if k_end == k_start:
+            outputs.append(torch.zeros_like(q_part))
+            continue
+        output = scaled_dot_product_attention(
+            q_part.transpose(0, 1).unsqueeze(0),
+            key[k_start:k_end].transpose(0, 1).unsqueeze(0),
+            value[k_start:k_end].transpose(0, 1).unsqueeze(0),
+            dropout_p=0.0,
+        )
+        outputs.append(output.squeeze(0).transpose(0, 1))
+    if not outputs:
+        return torch.empty_like(query)
+    return torch.cat(outputs, dim=0)
+
+
 class RotaryAttention(nn.Module):
     def __init__(
         self,
@@ -218,6 +350,49 @@ class RotaryAttention(nn.Module):
         x = self.proj(x)
         x = self.proj_drop(x)
         return x
+
+    def forward_packed(
+        self,
+        x: torch.Tensor,
+        pos: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        *,
+        backend: str,
+    ) -> torch.Tensor:
+        """Self-attention for packed per-sample patch sequences."""
+        if x.dim() != 2:
+            raise ValueError("packed RotaryAttention input must be [tokens,C]")
+        token_count, channels = x.shape
+        qkv = self.qkv(x).reshape(
+            token_count,
+            3,
+            self.num_heads,
+            channels // self.num_heads,
+        ).permute(1, 0, 2, 3)
+        query, key, value = qkv[0], qkv[1], qkv[2]
+        query = self.q_norm(query)
+        key = self.k_norm(key)
+        if token_count:
+            query, key = apply_rotary_emb(
+                query.unsqueeze(0),
+                key.unsqueeze(0),
+                freqs_cis=pos,
+            )
+            query = query.squeeze(0)
+            key = key.squeeze(0)
+        output = packed_variable_length_attention(
+            query,
+            key,
+            value,
+            cu_seqlens,
+            cu_seqlens,
+            max_seqlen,
+            max_seqlen,
+            backend=backend,
+        )
+        output = output.reshape(token_count, channels)
+        return self.proj_drop(self.proj(output))
 
 
 class MLP(nn.Module):

@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -13,6 +15,7 @@ from .modules import (
     TimestepConditioner,
     apply_adaln,
     apply_rotary_emb,
+    packed_variable_length_attention,
     precompute_freqs_cis_2d,
 )
 
@@ -56,11 +59,56 @@ def split_views(t: torch.Tensor, num_views: int, tokens_per_view: int) -> torch.
     )
 
 
+VIEW_ATTENTION_EDGE_MODES = {"none", "all", "valid_only"}
+PATCH_REFERENCE_ATTENTION_MODES = {"global", "correspondence"}
+PATCH_WRAPPED_ATTENTION_MODES = {"global", "aligned"}
+
+
+def parse_view_attention_matrix(matrix, num_views: int):
+    """Parse a query-row/key-column attention matrix.
+
+    Rows are separated by ``;`` and columns by ``,``. Each edge is one of:
+    ``none`` (edge disabled), ``all`` (all source tokens), or ``valid_only``
+    (only geometrically valid source tokens).
+    """
+    if isinstance(matrix, str):
+        rows = [
+            [cell.strip().lower() for cell in row.split(",")]
+            for row in matrix.split(";")
+            if row.strip()
+        ]
+    else:
+        rows = [
+            [str(cell).strip().lower() for cell in row]
+            for row in matrix
+        ]
+    if len(rows) != num_views:
+        raise ValueError(
+            "view attention matrix must have "
+            f"{num_views} rows, got {len(rows)}"
+        )
+    for row_index, row in enumerate(rows):
+        if len(row) != num_views:
+            raise ValueError(
+                "view attention matrix row "
+                f"{row_index} must have {num_views} columns, got {len(row)}"
+            )
+        for column_index, mode in enumerate(row):
+            if mode not in VIEW_ATTENTION_EDGE_MODES:
+                raise ValueError(
+                    "view attention matrix entries must be "
+                    "none|all|valid_only, got "
+                    f"{mode!r} at row {row_index}, column {column_index}"
+                )
+    return tuple(tuple(row) for row in rows)
+
+
 def view_attention_sources(
     policy: str,
     query_view: int,
     num_views: int,
     isolate_refs: bool = False,
+    view_attention_matrix=None,
 ):
     """Return the image views visible to one query view.
 
@@ -92,7 +140,183 @@ def view_attention_sources(
         if query_view == wrapped_view:
             return reference_views + [wrapped_view]
         return reference_views
+    if policy == "directed_reference":
+        if query_view == 0:
+            return reference_views + [wrapped_view]
+        if query_view == wrapped_view:
+            return reference_views
+        return []
+    if policy == "custom":
+        matrix = parse_view_attention_matrix(
+            view_attention_matrix,
+            num_views,
+        )
+        return [
+            source
+            for source, mode in enumerate(matrix[query_view])
+            if mode != "none"
+        ]
     raise ValueError(f"unknown view attention policy {policy!r}")
+
+
+def _local_reference_key_mask(
+    correspondence_indices: torch.Tensor,
+    correspondence_valid: torch.Tensor,
+    *,
+    reference_index: int,
+    query_token_indices: torch.Tensor,
+    key_token_indices: torch.Tensor,
+    dense_tokens_per_view: int,
+) -> torch.Tensor:
+    """Return ``[B,Q,K]`` for one depth-corresponded reference edge."""
+    if correspondence_indices is None or correspondence_valid is None:
+        raise ValueError(
+            "correspondence-local reference attention requires indices and valid"
+        )
+    if (
+        correspondence_indices.dim() != 4
+        or correspondence_valid.shape != correspondence_indices.shape
+    ):
+        raise ValueError(
+            "patch correspondence indices/valid must be matching [B,R,L,S]"
+        )
+    if correspondence_indices.shape[2] != dense_tokens_per_view:
+        raise ValueError(
+            "patch correspondence token count does not match the patch grid"
+        )
+    if not (0 <= reference_index < correspondence_indices.shape[1]):
+        raise ValueError(
+            f"reference index {reference_index} is outside correspondence "
+            f"count {correspondence_indices.shape[1]}"
+        )
+    query_token_indices = query_token_indices.to(
+        device=correspondence_indices.device,
+        dtype=torch.long,
+    )
+    key_token_indices = key_token_indices.to(
+        device=correspondence_indices.device,
+        dtype=torch.long,
+    )
+    selected_indices = correspondence_indices[
+        :, reference_index
+    ].index_select(1, query_token_indices)
+    selected_valid = correspondence_valid[
+        :, reference_index
+    ].index_select(1, query_token_indices)
+    inverse = torch.full(
+        (dense_tokens_per_view,),
+        -1,
+        dtype=torch.long,
+        device=correspondence_indices.device,
+    )
+    inverse[key_token_indices] = torch.arange(
+        key_token_indices.numel(),
+        device=correspondence_indices.device,
+    )
+    key_positions = inverse[selected_indices.clamp(
+        min=0,
+        max=dense_tokens_per_view - 1,
+    )]
+    selected_valid = selected_valid & (key_positions >= 0)
+    output = torch.zeros(
+        correspondence_indices.shape[0],
+        query_token_indices.numel(),
+        key_token_indices.numel(),
+        dtype=torch.int16,
+        device=correspondence_indices.device,
+    )
+    output.scatter_add_(
+        2,
+        key_positions.clamp_min(0),
+        selected_valid.to(output.dtype),
+    )
+    return output > 0
+
+
+def _local_aligned_key_mask(
+    *,
+    query_token_indices: torch.Tensor,
+    key_token_indices: torch.Tensor,
+    grid_width: int,
+    neighbourhood: int,
+) -> torch.Tensor:
+    """Return ``[1,Q,K]`` for a same-grid square patch neighbourhood."""
+    if grid_width < 1:
+        raise ValueError("local aligned attention requires grid_width >= 1")
+    if neighbourhood < 1 or neighbourhood % 2 == 0:
+        raise ValueError(
+            "local attention neighbourhood must be a positive odd integer"
+        )
+    query_token_indices = query_token_indices.to(dtype=torch.long)
+    key_token_indices = key_token_indices.to(
+        device=query_token_indices.device,
+        dtype=torch.long,
+    )
+    radius = neighbourhood // 2
+    query_row = torch.div(
+        query_token_indices,
+        grid_width,
+        rounding_mode="floor",
+    )[:, None]
+    query_col = query_token_indices.remainder(grid_width)[:, None]
+    key_row = torch.div(
+        key_token_indices,
+        grid_width,
+        rounding_mode="floor",
+    )[None, :]
+    key_col = key_token_indices.remainder(grid_width)[None, :]
+    return (
+        (query_row - key_row).abs() <= radius
+    ).logical_and(
+        (query_col - key_col).abs() <= radius
+    )[None]
+
+
+def _local_source_key_mask(
+    *,
+    query_view: int,
+    source_view: int,
+    num_views: int,
+    wrapped_reference_view: bool,
+    reference_attention_mode: str,
+    wrapped_attention_mode: str,
+    correspondence_indices: torch.Tensor,
+    correspondence_valid: torch.Tensor,
+    query_token_indices: torch.Tensor,
+    key_token_indices: torch.Tensor,
+    dense_tokens_per_view: int,
+    grid_width: int,
+    neighbourhood: int,
+):
+    """Return a query-dependent mask for a local edge, or ``None`` if global."""
+    if query_view != 0:
+        return None
+    wrapped_view = num_views - 1 if wrapped_reference_view else None
+    if (
+        wrapped_view is not None
+        and source_view == wrapped_view
+        and wrapped_attention_mode == "aligned"
+    ):
+        return _local_aligned_key_mask(
+            query_token_indices=query_token_indices,
+            key_token_indices=key_token_indices,
+            grid_width=grid_width,
+            neighbourhood=neighbourhood,
+        )
+    reference_end = num_views - int(wrapped_reference_view)
+    if (
+        1 <= source_view < reference_end
+        and reference_attention_mode == "correspondence"
+    ):
+        return _local_reference_key_mask(
+            correspondence_indices,
+            correspondence_valid,
+            reference_index=source_view - 1,
+            query_token_indices=query_token_indices,
+            key_token_indices=key_token_indices,
+            dense_tokens_per_view=dense_tokens_per_view,
+        )
+    return None
 
 
 def apply_view_attention_policy(
@@ -104,12 +328,24 @@ def apply_view_attention_policy(
     tokens_per_view: int,
     policy: str,
     view_valid_mask: torch.Tensor = None,
+    view_key_valid_mask: torch.Tensor = None,
+    view_query_valid_mask: torch.Tensor = None,
     isolate_refs: bool = False,
+    view_attention_matrix=None,
+    wrapped_reference_view: bool = False,
+    reference_attention_mode: str = "global",
+    wrapped_attention_mode: str = "global",
+    patch_correspondence_indices: torch.Tensor = None,
+    patch_correspondence_valid: torch.Tensor = None,
+    grid_width: int = None,
+    local_neighbourhood: int = 3,
+    local_attention_logit_bias: float = 0.0,
 ) -> torch.Tensor:
     """Run image-only SDPA with directional per-view visibility.
 
-    ``view_valid_mask`` is ``[B,V,L]`` and masks invalid warped patches as
-    both keys and query outputs without materializing a quadratic mask.
+    Key and query masks are independently configurable ``[B,V,L]`` tensors.
+    ``view_valid_mask`` is the backward-compatible shorthand that applies one
+    mask to both directions.
     """
     batch, _, sequence, _ = query.shape
     expected = num_views * tokens_per_view
@@ -119,14 +355,61 @@ def apply_view_attention_policy(
             f"{sequence}, {key.shape[2]}, {value.shape[2]}"
         )
     if view_valid_mask is not None:
-        expected_mask = (batch, num_views, tokens_per_view)
-        if tuple(view_valid_mask.shape) != expected_mask:
+        if (
+            view_key_valid_mask is not None
+            or view_query_valid_mask is not None
+        ):
             raise ValueError(
-                f"view_valid_mask must be {expected_mask}, got "
-                f"{tuple(view_valid_mask.shape)}"
+                "view_valid_mask cannot be combined with separate key/query "
+                "validity masks"
             )
-        view_valid_mask = view_valid_mask.to(device=query.device, dtype=torch.bool)
+        view_key_valid_mask = view_valid_mask
+        view_query_valid_mask = view_valid_mask
+    for mask_name, mask in (
+        ("view_key_valid_mask", view_key_valid_mask),
+        ("view_query_valid_mask", view_query_valid_mask),
+    ):
+        if mask is None:
+            continue
+        expected_mask = (batch, num_views, tokens_per_view)
+        if tuple(mask.shape) != expected_mask:
+            raise ValueError(
+                f"{mask_name} must be {expected_mask}, got "
+                f"{tuple(mask.shape)}"
+            )
+    if view_key_valid_mask is not None:
+        view_key_valid_mask = view_key_valid_mask.to(
+            device=query.device,
+            dtype=torch.bool,
+        )
+    if view_query_valid_mask is not None:
+        view_query_valid_mask = view_query_valid_mask.to(
+            device=query.device,
+            dtype=torch.bool,
+        )
+    if reference_attention_mode not in PATCH_REFERENCE_ATTENTION_MODES:
+        raise ValueError(
+            "reference attention mode must be global|correspondence"
+        )
+    if wrapped_attention_mode not in PATCH_WRAPPED_ATTENTION_MODES:
+        raise ValueError("wrapped attention mode must be global|aligned")
+    local_attention = (
+        reference_attention_mode == "correspondence"
+        or wrapped_attention_mode == "aligned"
+    )
+    if local_attention and grid_width is None:
+        raise ValueError("local patch attention requires grid_width")
+    dense_indices = torch.arange(
+        tokens_per_view,
+        device=query.device,
+        dtype=torch.long,
+    )
 
+    custom_matrix = (
+        parse_view_attention_matrix(view_attention_matrix, num_views)
+        if policy == "custom"
+        else None
+    )
     outputs = []
     for query_view in range(num_views):
         query_start = query_view * tokens_per_view
@@ -136,7 +419,13 @@ def apply_view_attention_policy(
             query_view,
             num_views,
             isolate_refs=isolate_refs,
+            view_attention_matrix=custom_matrix,
         )
+        if not sources:
+            outputs.append(
+                torch.zeros_like(query[:, :, query_start:query_end])
+            )
+            continue
         key_parts = [
             key[
                 :,
@@ -153,13 +442,122 @@ def apply_view_attention_policy(
             ]
             for source in sources
         ]
-        attention_mask = None
-        if view_valid_mask is not None:
-            key_valid = torch.cat(
-                [view_valid_mask[:, source] for source in sources],
-                dim=1,
+        key_valid_parts = []
+        local_bias_parts = []
+        query_dependent_mask = False
+        local_bias_applies = False
+        for source in sources:
+            local_mask = _local_source_key_mask(
+                query_view=query_view,
+                source_view=source,
+                num_views=num_views,
+                wrapped_reference_view=wrapped_reference_view,
+                reference_attention_mode=reference_attention_mode,
+                wrapped_attention_mode=wrapped_attention_mode,
+                correspondence_indices=patch_correspondence_indices,
+                correspondence_valid=patch_correspondence_valid,
+                query_token_indices=dense_indices,
+                key_token_indices=dense_indices,
+                dense_tokens_per_view=tokens_per_view,
+                grid_width=grid_width,
+                neighbourhood=local_neighbourhood,
             )
-            attention_mask = key_valid[:, None, None, :]
+            if custom_matrix is not None:
+                edge_mode = custom_matrix[query_view][source]
+                if edge_mode == "valid_only":
+                    if view_key_valid_mask is None:
+                        raise ValueError(
+                            "custom view attention uses valid_only but no "
+                            "geometric key-validity mask was supplied"
+                        )
+                    base_valid = view_key_valid_mask[:, source]
+                elif edge_mode == "all":
+                    base_valid = torch.ones(
+                        batch,
+                        tokens_per_view,
+                        device=query.device,
+                        dtype=torch.bool,
+                    )
+                else:
+                    raise AssertionError(
+                        f"disabled edge {query_view}->{source} reached SDPA"
+                    )
+            elif view_key_valid_mask is not None:
+                base_valid = view_key_valid_mask[:, source]
+            else:
+                base_valid = torch.ones(
+                    batch,
+                    tokens_per_view,
+                    device=query.device,
+                    dtype=torch.bool,
+                )
+            # Aligned wrapped attention is defined over valid wrapped patches
+            # even if the broader edge policy says "all".
+            if (
+                query_view == 0
+                and wrapped_reference_view
+                and source == num_views - 1
+                and wrapped_attention_mode == "aligned"
+            ):
+                if view_key_valid_mask is None:
+                    raise ValueError(
+                        "aligned wrapped attention requires wrapped validity"
+                    )
+                base_valid = base_valid & view_key_valid_mask[:, source]
+            if local_mask is None:
+                allowed = base_valid[:, None, :]
+                key_valid_parts.append(allowed)
+                local_bias_parts.append(torch.zeros_like(allowed))
+            else:
+                query_dependent_mask = True
+                local_bias_applies = True
+                if local_mask.shape[0] == 1 and batch != 1:
+                    local_mask = local_mask.expand(batch, -1, -1)
+                allowed = local_mask & base_valid[:, None, :]
+                key_valid_parts.append(allowed)
+                local_bias_parts.append(allowed)
+        attention_mask = None
+        if key_valid_parts:
+            if query_dependent_mask:
+                key_valid_parts = [
+                    part.expand(batch, tokens_per_view, -1)
+                    if part.shape[1] == 1
+                    else part
+                    for part in key_valid_parts
+                ]
+                attention_mask = torch.cat(
+                    key_valid_parts,
+                    dim=2,
+                )[:, None]
+                if local_bias_applies and local_attention_logit_bias != 0.0:
+                    local_bias_parts = [
+                        part.expand(batch, tokens_per_view, -1)
+                        if part.shape[1] == 1
+                        else part
+                        for part in local_bias_parts
+                    ]
+                    local_bias_mask = torch.cat(
+                        local_bias_parts,
+                        dim=2,
+                    )[:, None]
+                    allowed_mask = attention_mask
+                    attention_mask = torch.zeros(
+                        allowed_mask.shape,
+                        device=query.device,
+                        dtype=query.dtype,
+                    ).masked_fill(
+                        ~allowed_mask,
+                        -float("inf"),
+                    )
+                    attention_mask = attention_mask + (
+                        local_bias_mask.to(query.dtype)
+                        * float(local_attention_logit_bias)
+                    )
+            else:
+                attention_mask = torch.cat(
+                    key_valid_parts,
+                    dim=2,
+                )[:, None, :1]
         output = F.scaled_dot_product_attention(
             query[:, :, query_start:query_end],
             torch.cat(key_parts, dim=2),
@@ -167,12 +565,270 @@ def apply_view_attention_policy(
             dropout_p=0.0,
             attn_mask=attention_mask,
         )
-        if view_valid_mask is not None:
-            output = output * view_valid_mask[
+        if view_query_valid_mask is not None:
+            output = output * view_query_valid_mask[
                 :, query_view, None, :, None
             ].to(output.dtype)
         outputs.append(output)
     return torch.cat(outputs, dim=2)
+
+
+PATCH_SKIP_GATE_TYPES = {"scalar", "channel", "token", "add"}
+
+
+def parse_patch_skip_connections(
+    connections: str,
+    default_gate: str,
+    patch_depth: int,
+):
+    """Parse one-based ``source:destination[:gate]`` DiT skip edges."""
+    default_gate = str(default_gate).lower()
+    if default_gate not in PATCH_SKIP_GATE_TYPES:
+        raise ValueError(
+            "patch skip default gate must be scalar|channel|token|add, got "
+            f"{default_gate!r}"
+        )
+    parsed = []
+    seen_edges = set()
+    seen_destinations = set()
+    for raw in str(connections).split(","):
+        raw = raw.strip()
+        if not raw:
+            continue
+        parts = [part.strip() for part in raw.split(":")]
+        if len(parts) not in (2, 3):
+            raise ValueError(
+                "patch skip entries must be source:destination[:gate], got "
+                f"{raw!r}"
+            )
+        try:
+            source = int(parts[0])
+            destination = int(parts[1])
+        except ValueError as exc:
+            raise ValueError(
+                f"patch skip block indices must be integers, got {raw!r}"
+            ) from exc
+        gate = parts[2].lower() if len(parts) == 3 else default_gate
+        if source < 1 or destination < 1 or source >= destination:
+            raise ValueError(
+                "patch skip connections require "
+                f"1 <= source < destination, got {raw!r}"
+            )
+        if destination > int(patch_depth):
+            raise ValueError(
+                f"patch skip destination {destination} exceeds "
+                f"patch_depth={patch_depth}"
+            )
+        if gate not in PATCH_SKIP_GATE_TYPES:
+            raise ValueError(
+                "patch skip gate must be scalar|channel|token|add, got "
+                f"{gate!r}"
+            )
+        edge = (source, destination)
+        if edge in seen_edges:
+            raise ValueError(
+                f"duplicate patch skip connection {source}:{destination}"
+            )
+        if destination in seen_destinations:
+            raise ValueError(
+                "each patch skip destination may have only one source; "
+                f"block {destination} is repeated"
+            )
+        seen_edges.add(edge)
+        seen_destinations.add(destination)
+        parsed.append((source, destination, gate))
+    return parsed
+
+
+class PatchSkipFusion(nn.Module):
+    """Fuse one earlier patch-token state into a later DiT state.
+
+    ``scalar``, ``channel``, and dynamic per-token gates are zero-initialized,
+    so adding them to a pretrained checkpoint is an exact no-op at step zero.
+    ``add`` is the explicit ungated ablation and therefore changes the state
+    immediately.
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        gate_type: str = "scalar",
+        token_hidden_dim: int = 128,
+        normalize: bool = True,
+    ):
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.gate_type = str(gate_type).lower()
+        self.normalize = bool(normalize)
+        if self.gate_type not in PATCH_SKIP_GATE_TYPES:
+            raise ValueError(
+                "patch skip gate must be scalar|channel|token|add, got "
+                f"{self.gate_type!r}"
+            )
+        if int(token_hidden_dim) < 1:
+            raise ValueError("patch skip token_hidden_dim must be >= 1")
+
+        # Parameter-free pre-normalization prevents a long skip from changing
+        # feature scale merely because its source comes from a shallower block.
+        self.source_norm = (
+            nn.LayerNorm(self.hidden_size, elementwise_affine=False)
+            if self.normalize
+            else nn.Identity()
+        )
+        self.destination_norm = (
+            nn.LayerNorm(self.hidden_size, elementwise_affine=False)
+            if self.normalize
+            else nn.Identity()
+        )
+        self.gate = None
+        self.token_gate = None
+        if self.gate_type == "scalar":
+            self.gate = nn.Parameter(torch.zeros(1))
+        elif self.gate_type == "channel":
+            self.gate = nn.Parameter(torch.zeros(self.hidden_size))
+        elif self.gate_type == "token":
+            self.token_gate = nn.Sequential(
+                nn.Linear(2 * self.hidden_size, int(token_hidden_dim)),
+                nn.SiLU(),
+                nn.Linear(int(token_hidden_dim), 1),
+            )
+            nn.init.zeros_(self.token_gate[-1].weight)
+            nn.init.zeros_(self.token_gate[-1].bias)
+
+    def forward(
+        self,
+        destination: torch.Tensor,
+        source: torch.Tensor,
+    ):
+        if tuple(destination.shape) != tuple(source.shape):
+            raise ValueError(
+                "patch skip source and destination shapes must match, got "
+                f"{tuple(source.shape)} and {tuple(destination.shape)}"
+            )
+        if destination.dim() != 3 or destination.shape[-1] != self.hidden_size:
+            raise ValueError(
+                "patch skip states must be [B*V,L,H] with "
+                f"H={self.hidden_size}, got {tuple(destination.shape)}"
+            )
+
+        source_value = self.source_norm(source)
+        if self.gate_type == "add":
+            effective_gate = destination.new_ones(1)
+        elif self.gate_type == "token":
+            effective_gate = torch.tanh(
+                self.token_gate(
+                    torch.cat(
+                        [
+                            self.destination_norm(destination),
+                            source_value,
+                        ],
+                        dim=-1,
+                    )
+                )
+            )
+        else:
+            effective_gate = torch.tanh(self.gate).to(
+                device=destination.device,
+                dtype=destination.dtype,
+            )
+            if self.gate_type == "channel":
+                effective_gate = effective_gate.view(1, 1, -1)
+
+        update = source_value * effective_gate
+        output = destination + update
+        gate_float = effective_gate.detach().float()
+        update_rms = update.detach().float().square().mean().sqrt()
+        destination_rms = (
+            destination.detach().float().square().mean().sqrt()
+        )
+        diagnostics = {
+            "gate_mean": gate_float.mean(),
+            "gate_abs_mean": gate_float.abs().mean(),
+            "gate_std": gate_float.std(unbiased=False),
+            "update_to_destination_rms": (
+                update_rms / destination_rms.clamp_min(1e-8)
+            ),
+        }
+        return output, diagnostics
+
+
+class PatchSkipRouter(nn.Module):
+    """Own and route a configurable set of acyclic patch-level DiT skips."""
+
+    def __init__(
+        self,
+        hidden_size: int,
+        patch_depth: int,
+        connections: str,
+        default_gate: str = "scalar",
+        token_hidden_dim: int = 128,
+        normalize: bool = True,
+    ):
+        super().__init__()
+        self.specs = tuple(
+            parse_patch_skip_connections(
+                connections,
+                default_gate,
+                patch_depth,
+            )
+        )
+        if not self.specs:
+            raise ValueError(
+                "patch skip routing requires at least one connection"
+            )
+        self.fusions = nn.ModuleDict()
+        self._source_blocks = set()
+        self._destination_keys = {}
+        for source, destination, gate_type in self.specs:
+            key = f"b{source}_to_b{destination}"
+            self.fusions[key] = PatchSkipFusion(
+                hidden_size,
+                gate_type=gate_type,
+                token_hidden_dim=token_hidden_dim,
+                normalize=normalize,
+            )
+            self._source_blocks.add(source)
+            self._destination_keys[destination] = key
+
+    def is_source(self, block_number: int) -> bool:
+        return int(block_number) in self._source_blocks
+
+    def has_destination(self, block_number: int) -> bool:
+        return int(block_number) in self._destination_keys
+
+    def save_after(
+        self,
+        block_number: int,
+        state: torch.Tensor,
+        saved_states: dict,
+    ) -> None:
+        if self.is_source(block_number):
+            saved_states[int(block_number)] = state
+
+    def fuse_before(
+        self,
+        block_number: int,
+        state: torch.Tensor,
+        saved_states: dict,
+    ):
+        key = self._destination_keys.get(int(block_number))
+        if key is None:
+            return state, None
+        source = next(
+            source
+            for source, destination, _ in self.specs
+            if destination == int(block_number)
+        )
+        if source not in saved_states:
+            raise RuntimeError(
+                f"patch skip source block {source} was not captured before "
+                f"destination block {block_number}"
+            )
+        state, diagnostics = self.fusions[key](
+            state,
+            saved_states[source],
+        )
+        return state, (key, diagnostics)
 
 
 class PatchGeometryEmbedder(nn.Module):
@@ -768,6 +1424,15 @@ class MMDiTJointAttention(nn.Module):
         self.proj_drop_x = nn.Dropout(proj_drop)
         self.proj_drop_y = nn.Dropout(proj_drop)
 
+    def _project_image_query(self, x: torch.Tensor) -> torch.Tensor:
+        """Project a replacement query through the complete wrapped module.
+
+        Calling ``qkv_x`` rather than slicing its raw weight is essential when
+        the fused projection is LoRA- or distributed-module wrapped: adapters,
+        dropout, hooks, and sharding live in ``forward``.
+        """
+        return self.qkv_x(x)[..., :self.dim]
+
     def forward(
             self,
             x: torch.Tensor,
@@ -779,7 +1444,19 @@ class MMDiTJointAttention(nn.Module):
             joint_views: bool = True,
             isolate_refs: bool = False,
             view_attention_policy: str = "legacy",
-            view_valid_mask: torch.Tensor = None,
+            view_attention_matrix=None,
+            view_key_valid_mask: torch.Tensor = None,
+            view_query_valid_mask: torch.Tensor = None,
+            wrapped_reference_view: bool = False,
+            reference_attention_mode: str = "global",
+            wrapped_attention_mode: str = "global",
+            patch_correspondence_indices: torch.Tensor = None,
+            patch_correspondence_valid: torch.Tensor = None,
+            grid_width: int = None,
+            local_neighbourhood: int = 3,
+            local_attention_logit_bias: float = 0.0,
+            render_query_x: torch.Tensor = None,
+            render_query_mask: torch.Tensor = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # y is None when the text stream is disabled: the attention then runs single-stream over
         # the image tokens alone. Everything text-shaped below is skipped rather than fed zeros, so
@@ -802,6 +1479,46 @@ class MMDiTJointAttention(nn.Module):
         qx, kx, vx = qkv_x[0], qkv_x[1], qkv_x[2]
         qx = self.q_norm_x(qx)
         kx = self.k_norm_x(kx)
+        if render_query_x is not None:
+            if not joint_views or num_views < 2:
+                raise ValueError(
+                    "render query override requires merged multi-view attention"
+                )
+            expected = (By, Nx, C)
+            if tuple(render_query_x.shape) != expected:
+                raise ValueError(
+                    "render query override must be "
+                    f"{expected}, got {tuple(render_query_x.shape)}"
+                )
+            render_query = self._project_image_query(
+                render_query_x
+            ).reshape(
+                By,
+                Nx,
+                self.num_heads,
+                self.head_dim,
+            )
+            render_query = self.q_norm_x(render_query)
+            if render_query_mask is None or tuple(
+                render_query_mask.shape
+            ) != (By, Nx):
+                actual = (
+                    None
+                    if render_query_mask is None
+                    else tuple(render_query_mask.shape)
+                )
+                raise ValueError(
+                    "render query override mask must be "
+                    f"{(By, Nx)}, got {actual}"
+                )
+            render_query_mask = render_query_mask.to(
+                device=x.device,
+                dtype=torch.bool,
+            )
+        elif render_query_mask is not None:
+            raise ValueError(
+                "render query override mask requires render_query_x"
+            )
 
         # Note the batch: image tokens are at B (== B*V), text at By. Using B here would be a
         # shape error at V>1 and a silent no-op at V=1.
@@ -812,6 +1529,31 @@ class MMDiTJointAttention(nn.Module):
             ky = self.k_norm_y(ky)
 
         qx, kx = apply_rotary_emb(qx, kx, freqs_cis=pos_img)
+        if render_query_x is not None:
+            render_query, _ = apply_rotary_emb(
+                render_query,
+                render_query,
+                freqs_cis=pos_img,
+            )
+            qx_by_view = qx.reshape(
+                By,
+                num_views,
+                Nx,
+                self.num_heads,
+                self.head_dim,
+            )
+            selected_render_query = torch.where(
+                render_query_mask[:, :, None, None],
+                render_query,
+                qx_by_view[:, 0],
+            )
+            qx = torch.cat(
+                [
+                    selected_render_query.unsqueeze(1),
+                    qx_by_view[:, 1:],
+                ],
+                dim=1,
+            ).reshape_as(qx)
         if text_on and pos_txt is not None:
             qy, ky = apply_rotary_emb(qy, ky, freqs_cis=pos_txt)
 
@@ -854,10 +1596,14 @@ class MMDiTJointAttention(nn.Module):
                 q_joint, k_joint, v_joint = qx, kx, vx
 
         n_txt = Ny if text_on else 0
-        if view_attention_policy != "legacy":
+        local_attention = (
+            reference_attention_mode != "global"
+            or wrapped_attention_mode != "global"
+        )
+        if view_attention_policy != "legacy" or local_attention:
             if text_on:
                 raise ValueError(
-                    "non-legacy view attention policies are image-only"
+                    "directional/local view attention policies are image-only"
                 )
             if not joint_views:
                 raise ValueError(
@@ -870,8 +1616,20 @@ class MMDiTJointAttention(nn.Module):
                 num_views=num_views,
                 tokens_per_view=Nx,
                 policy=view_attention_policy,
-                view_valid_mask=view_valid_mask,
+                view_key_valid_mask=view_key_valid_mask,
+                view_query_valid_mask=view_query_valid_mask,
                 isolate_refs=isolate_refs,
+                view_attention_matrix=view_attention_matrix,
+                wrapped_reference_view=wrapped_reference_view,
+                reference_attention_mode=reference_attention_mode,
+                wrapped_attention_mode=wrapped_attention_mode,
+                patch_correspondence_indices=(
+                    patch_correspondence_indices
+                ),
+                patch_correspondence_valid=patch_correspondence_valid,
+                grid_width=grid_width,
+                local_neighbourhood=local_neighbourhood,
+                local_attention_logit_bias=local_attention_logit_bias,
             )
         elif isolate_refs and num_views > 1:
             if not joint_views:
@@ -917,6 +1675,711 @@ class MMDiTJointAttention(nn.Module):
             out_y = out_y.view(By, num_views, Ny, C)[:, 0]
         out_y = self.proj_drop_y(self.proj_y(out_y))
         return out_x, out_y
+
+    def forward_sparse_views(
+        self,
+        x_views,
+        pos_views,
+        *,
+        policy: str,
+        view_attention_matrix=None,
+        view_token_indices=None,
+        wrapped_reference_view: bool = False,
+        reference_attention_mode: str = "global",
+        wrapped_attention_mode: str = "global",
+        patch_correspondence_indices: torch.Tensor = None,
+        patch_correspondence_valid: torch.Tensor = None,
+        dense_tokens_per_view: int = None,
+        grid_width: int = None,
+        local_neighbourhood: int = 3,
+        local_attention_logit_bias: float = 0.0,
+        render_query_x: torch.Tensor = None,
+        render_query_mask: torch.Tensor = None,
+    ):
+        """Image-only attention over per-view variable token counts.
+
+        Each entry is ``[1,N_v,C]`` and may use a different ``N_v``. Invalid
+        wrapped patches are absent rather than represented by masked dense
+        tokens. The caller must gather ``pos_views`` from the original full
+        2D grid before invoking this method.
+        """
+        num_views = len(x_views)
+        if len(pos_views) != num_views:
+            raise ValueError("x_views and pos_views must have equal length")
+        if view_token_indices is None:
+            view_token_indices = [
+                torch.arange(
+                    view.shape[1],
+                    device=view.device,
+                    dtype=torch.long,
+                )
+                for view in x_views
+            ]
+        if len(view_token_indices) != num_views:
+            raise ValueError(
+                "one dense-grid token-index vector is required per sparse view"
+            )
+        if dense_tokens_per_view is None:
+            dense_tokens_per_view = max(
+                (int(indices.max()) + 1 if indices.numel() else 0)
+                for indices in view_token_indices
+            )
+        custom_matrix = (
+            parse_view_attention_matrix(view_attention_matrix, num_views)
+            if policy == "custom"
+            else None
+        )
+        if render_query_x is not None:
+            if num_views < 2:
+                raise ValueError(
+                    "sparse render query override requires multiple views"
+                )
+            expected = tuple(x_views[0].shape)
+            if tuple(render_query_x.shape) != expected:
+                raise ValueError(
+                    "sparse render query override must match the render "
+                    f"segment {expected}, got {tuple(render_query_x.shape)}"
+                )
+            if render_query_mask is None or tuple(
+                render_query_mask.shape
+            ) != expected[:2]:
+                actual = (
+                    None
+                    if render_query_mask is None
+                    else tuple(render_query_mask.shape)
+                )
+                raise ValueError(
+                    "sparse render query mask must be "
+                    f"{expected[:2]}, got {actual}"
+                )
+            render_query_mask = render_query_mask.to(
+                device=render_query_x.device,
+                dtype=torch.bool,
+            )
+        elif render_query_mask is not None:
+            raise ValueError(
+                "sparse render query mask requires render_query_x"
+            )
+        q_views = []
+        k_views = []
+        v_views = []
+        for view, pos in zip(x_views, pos_views):
+            if view.dim() != 3 or view.shape[0] != 1:
+                raise ValueError(
+                    "sparse view attention expects [1,N,C] tensors"
+                )
+            token_count = view.shape[1]
+            if pos.shape[0] != token_count:
+                raise ValueError(
+                    f"position count {pos.shape[0]} != tokens {token_count}"
+                )
+            qkv = self.qkv_x(view).reshape(
+                1,
+                token_count,
+                3,
+                self.num_heads,
+                self.head_dim,
+            ).permute(2, 0, 1, 3, 4)
+            query, key, value = qkv[0], qkv[1], qkv[2]
+            query = self.q_norm_x(query)
+            key = self.k_norm_x(key)
+            if token_count:
+                query, key = apply_rotary_emb(
+                    query,
+                    key,
+                    freqs_cis=pos,
+                )
+            q_views.append(query.transpose(1, 2))
+            k_views.append(key.transpose(1, 2))
+            v_views.append(value.transpose(1, 2))
+        if render_query_x is not None:
+            render_query = self._project_image_query(
+                render_query_x
+            ).reshape(
+                1,
+                render_query_x.shape[1],
+                self.num_heads,
+                self.head_dim,
+            )
+            render_query = self.q_norm_x(render_query)
+            if render_query_x.shape[1]:
+                render_query, _ = apply_rotary_emb(
+                    render_query,
+                    render_query,
+                    freqs_cis=pos_views[0],
+                )
+            render_query = render_query.transpose(1, 2)
+            q_views[0] = torch.where(
+                render_query_mask[:, None, :, None],
+                render_query,
+                q_views[0],
+            )
+
+        outputs = []
+        for query_view in range(num_views):
+            query = q_views[query_view]
+            query_count = query.shape[2]
+            if query_count == 0:
+                outputs.append(x_views[query_view].new_zeros(
+                    x_views[query_view].shape
+                ))
+                continue
+            sources = view_attention_sources(
+                policy,
+                query_view,
+                num_views,
+                view_attention_matrix=custom_matrix,
+            )
+            sources = [
+                source
+                for source in sources
+                if k_views[source].shape[2] > 0
+            ]
+            if not sources:
+                attention_output = query.new_zeros(
+                    1,
+                    self.num_heads,
+                    query_count,
+                    self.head_dim,
+                )
+            else:
+                mask_parts = []
+                local_bias_parts = []
+                query_dependent = False
+                local_bias_applies = False
+                for source in sources:
+                    local_mask = _local_source_key_mask(
+                        query_view=query_view,
+                        source_view=source,
+                        num_views=num_views,
+                        wrapped_reference_view=wrapped_reference_view,
+                        reference_attention_mode=reference_attention_mode,
+                        wrapped_attention_mode=wrapped_attention_mode,
+                        correspondence_indices=patch_correspondence_indices,
+                        correspondence_valid=patch_correspondence_valid,
+                        query_token_indices=view_token_indices[query_view],
+                        key_token_indices=view_token_indices[source],
+                        dense_tokens_per_view=dense_tokens_per_view,
+                        grid_width=grid_width,
+                        neighbourhood=local_neighbourhood,
+                    )
+                    if local_mask is None:
+                        allowed = torch.ones(
+                            1,
+                            query_count,
+                            k_views[source].shape[2],
+                            dtype=torch.bool,
+                            device=query.device,
+                        )
+                        mask_parts.append(allowed)
+                        local_bias_parts.append(torch.zeros_like(allowed))
+                    else:
+                        query_dependent = True
+                        local_bias_applies = True
+                        mask_parts.append(local_mask)
+                        local_bias_parts.append(local_mask)
+                attention_mask = (
+                    torch.cat(mask_parts, dim=2)[:, None]
+                    if query_dependent
+                    else None
+                )
+                if (
+                    attention_mask is not None
+                    and local_bias_applies
+                    and local_attention_logit_bias != 0.0
+                ):
+                    local_bias_mask = torch.cat(
+                        local_bias_parts,
+                        dim=2,
+                    )[:, None]
+                    allowed_mask = attention_mask
+                    attention_mask = torch.zeros(
+                        allowed_mask.shape,
+                        device=query.device,
+                        dtype=query.dtype,
+                    ).masked_fill(
+                        ~allowed_mask,
+                        -float("inf"),
+                    )
+                    attention_mask = attention_mask + (
+                        local_bias_mask.to(query.dtype)
+                        * float(local_attention_logit_bias)
+                    )
+                attention_output = F.scaled_dot_product_attention(
+                    query,
+                    torch.cat(
+                        [k_views[source] for source in sources],
+                        dim=2,
+                    ),
+                    torch.cat(
+                        [v_views[source] for source in sources],
+                        dim=2,
+                    ),
+                    dropout_p=0.0,
+                    attn_mask=attention_mask,
+                )
+            attention_output = attention_output.transpose(1, 2).reshape(
+                1,
+                query_count,
+                self.dim,
+            )
+            outputs.append(
+                self.proj_drop_x(self.proj_x(attention_output))
+            )
+        return outputs
+
+    def forward_sparse_packed(
+        self,
+        x: torch.Tensor,
+        pos: torch.Tensor,
+        view_lengths,
+        *,
+        policy: str,
+        view_attention_matrix=None,
+        backend: str,
+        view_token_indices=None,
+        wrapped_reference_view: bool = False,
+        reference_attention_mode: str = "global",
+        wrapped_attention_mode: str = "global",
+        patch_correspondence_indices: torch.Tensor = None,
+        patch_correspondence_valid: torch.Tensor = None,
+        dense_tokens_per_view: int = None,
+        grid_width: int = None,
+        local_neighbourhood: int = 3,
+        local_attention_logit_bias: float = 0.0,
+        render_query_x=None,
+        render_query_mask=None,
+    ) -> torch.Tensor:
+        """Batch-aware ragged attention over packed sparse image views.
+
+        Tokens are laid out sample-major and view-minor. ``view_lengths[b][v]``
+        defines every segment, and attention calls are packed with cumulative
+        sample lengths so no token can cross a sample boundary.
+        """
+        if x.dim() != 2:
+            raise ValueError("packed sparse attention expects [tokens,C]")
+        batch = len(view_lengths)
+        if batch < 1:
+            raise ValueError("packed sparse attention needs at least one sample")
+        num_views = len(view_lengths[0])
+        if num_views < 1 or any(
+            len(sample_lengths) != num_views
+            for sample_lengths in view_lengths
+        ):
+            raise ValueError("all sparse samples must have equal view count")
+        lengths = tuple(
+            tuple(int(length) for length in sample_lengths)
+            for sample_lengths in view_lengths
+        )
+        if any(length < 0 for sample in lengths for length in sample):
+            raise ValueError("sparse view lengths cannot be negative")
+        total_tokens = sum(length for sample in lengths for length in sample)
+        if total_tokens != x.shape[0] or pos.shape[0] != total_tokens:
+            raise ValueError(
+                "packed sparse token/position count does not match layout: "
+                f"x={x.shape[0]}, pos={pos.shape[0]}, layout={total_tokens}"
+            )
+        if view_token_indices is None:
+            view_token_indices = tuple(
+                tuple(
+                    torch.arange(
+                        length,
+                        device=x.device,
+                        dtype=torch.long,
+                    )
+                    for length in sample_lengths
+                )
+                for sample_lengths in lengths
+            )
+        if len(view_token_indices) != batch or any(
+            len(sample_indices) != num_views
+            for sample_indices in view_token_indices
+        ):
+            raise ValueError(
+                "packed sparse attention needs token indices for every "
+                "sample/view segment"
+            )
+        if dense_tokens_per_view is None:
+            dense_tokens_per_view = max(
+                (
+                    int(indices.max()) + 1
+                    if indices.numel()
+                    else 0
+                )
+                for sample_indices in view_token_indices
+                for indices in sample_indices
+            )
+        local_attention = (
+            reference_attention_mode != "global"
+            or wrapped_attention_mode != "global"
+        )
+        if local_attention and backend != "sdpa":
+            raise ValueError(
+                "packed local patch attention requires the sdpa backend"
+            )
+
+        segment_slices = []
+        cursor = 0
+        for sample_lengths in lengths:
+            sample_slices = []
+            for length in sample_lengths:
+                sample_slices.append(slice(cursor, cursor + length))
+                cursor += length
+            segment_slices.append(tuple(sample_slices))
+        if render_query_x is not None:
+            if len(render_query_x) != batch:
+                raise ValueError(
+                    "packed render query override needs one tensor per sample"
+                )
+            if render_query_mask is None or len(render_query_mask) != batch:
+                raise ValueError(
+                    "packed render query override needs one mask per sample"
+                )
+            for sample_index, query_input in enumerate(render_query_x):
+                expected = (
+                    lengths[sample_index][0],
+                    self.dim,
+                )
+                if tuple(query_input.shape) != expected:
+                    raise ValueError(
+                        "packed render query override must be "
+                        f"{expected}, got {tuple(query_input.shape)}"
+                    )
+                if tuple(render_query_mask[sample_index].shape) != (
+                    expected[0],
+                ):
+                    raise ValueError(
+                        "packed render query mask must be "
+                        f"{(expected[0],)}, got "
+                        f"{tuple(render_query_mask[sample_index].shape)}"
+                    )
+        elif render_query_mask is not None:
+            raise ValueError(
+                "packed render query mask requires render_query_x"
+            )
+
+        qkv = self.qkv_x(x).reshape(
+            total_tokens,
+            3,
+            self.num_heads,
+            self.head_dim,
+        ).permute(1, 0, 2, 3)
+        query, key, value = qkv[0], qkv[1], qkv[2]
+        query = self.q_norm_x(query)
+        key = self.k_norm_x(key)
+        if total_tokens:
+            query, key = apply_rotary_emb(
+                query.unsqueeze(0),
+                key.unsqueeze(0),
+                freqs_cis=pos,
+            )
+            query = query.squeeze(0)
+            key = key.squeeze(0)
+        if render_query_x is not None:
+            query_segments = []
+            for sample_index, sample_slices in enumerate(segment_slices):
+                for view_index, segment_slice in enumerate(sample_slices):
+                    if view_index != 0:
+                        query_segments.append(query[segment_slice])
+                        continue
+                    query_input = render_query_x[sample_index]
+                    render_query = self._project_image_query(
+                        query_input
+                    ).reshape(
+                        query_input.shape[0],
+                        self.num_heads,
+                        self.head_dim,
+                    )
+                    render_query = self.q_norm_x(render_query)
+                    if query_input.shape[0]:
+                        render_pos = pos[segment_slice]
+                        render_query, _ = apply_rotary_emb(
+                            render_query.unsqueeze(0),
+                            render_query.unsqueeze(0),
+                            freqs_cis=render_pos,
+                        )
+                        render_query = render_query.squeeze(0)
+                    query_mask = render_query_mask[sample_index].to(
+                        device=x.device,
+                        dtype=torch.bool,
+                    )
+                    query_segments.append(torch.where(
+                        query_mask[:, None, None],
+                        render_query,
+                        query[segment_slice],
+                    ))
+            query = torch.cat(query_segments, dim=0)
+
+        custom_matrix = (
+            parse_view_attention_matrix(view_attention_matrix, num_views)
+            if policy == "custom"
+            else None
+        )
+        sources_by_view = [
+            tuple(
+                view_attention_sources(
+                    policy,
+                    query_view,
+                    num_views,
+                    view_attention_matrix=custom_matrix,
+                )
+            )
+            for query_view in range(num_views)
+        ]
+        output_segments = [None] * (batch * num_views)
+
+        if backend == "sdpa":
+            for sample_index in range(batch):
+                for query_view, sources in enumerate(sources_by_view):
+                    segment_index = sample_index * num_views + query_view
+                    query_part = query[
+                        segment_slices[sample_index][query_view]
+                    ]
+                    if query_part.shape[0] == 0:
+                        output_segments[segment_index] = query_part
+                        continue
+                    key_parts = [
+                        key[segment_slices[sample_index][source]]
+                        for source in sources
+                        if lengths[sample_index][source] > 0
+                    ]
+                    value_parts = [
+                        value[segment_slices[sample_index][source]]
+                        for source in sources
+                        if lengths[sample_index][source] > 0
+                    ]
+                    if not key_parts:
+                        output_segments[segment_index] = torch.zeros_like(
+                            query_part
+                        )
+                        continue
+                    mask_parts = []
+                    local_bias_parts = []
+                    query_dependent = False
+                    local_bias_applies = False
+                    for source in sources:
+                        if lengths[sample_index][source] <= 0:
+                            continue
+                        local_mask = _local_source_key_mask(
+                            query_view=query_view,
+                            source_view=source,
+                            num_views=num_views,
+                            wrapped_reference_view=wrapped_reference_view,
+                            reference_attention_mode=reference_attention_mode,
+                            wrapped_attention_mode=wrapped_attention_mode,
+                            correspondence_indices=(
+                                patch_correspondence_indices[
+                                    sample_index:sample_index + 1
+                                ]
+                                if patch_correspondence_indices is not None
+                                else None
+                            ),
+                            correspondence_valid=(
+                                patch_correspondence_valid[
+                                    sample_index:sample_index + 1
+                                ]
+                                if patch_correspondence_valid is not None
+                                else None
+                            ),
+                            query_token_indices=(
+                                view_token_indices[sample_index][query_view]
+                            ),
+                            key_token_indices=(
+                                view_token_indices[sample_index][source]
+                            ),
+                            dense_tokens_per_view=dense_tokens_per_view,
+                            grid_width=grid_width,
+                            neighbourhood=local_neighbourhood,
+                        )
+                        if local_mask is None:
+                            allowed = torch.ones(
+                                1,
+                                query_part.shape[0],
+                                lengths[sample_index][source],
+                                dtype=torch.bool,
+                                device=x.device,
+                            )
+                            mask_parts.append(allowed)
+                            local_bias_parts.append(
+                                torch.zeros_like(allowed)
+                            )
+                        else:
+                            query_dependent = True
+                            local_bias_applies = True
+                            mask_parts.append(local_mask)
+                            local_bias_parts.append(local_mask)
+                    attention_mask = (
+                        torch.cat(mask_parts, dim=2)[:, None]
+                        if query_dependent
+                        else None
+                    )
+                    if (
+                        attention_mask is not None
+                        and local_bias_applies
+                        and local_attention_logit_bias != 0.0
+                    ):
+                        local_bias_mask = torch.cat(
+                            local_bias_parts,
+                            dim=2,
+                        )[:, None]
+                        allowed_mask = attention_mask
+                        attention_mask = torch.zeros(
+                            allowed_mask.shape,
+                            device=x.device,
+                            dtype=query.dtype,
+                        ).masked_fill(
+                            ~allowed_mask,
+                            -float("inf"),
+                        )
+                        attention_mask = attention_mask + (
+                            local_bias_mask.to(query.dtype)
+                            * float(local_attention_logit_bias)
+                        )
+                    attention = F.scaled_dot_product_attention(
+                        query_part.transpose(0, 1).unsqueeze(0),
+                        torch.cat(key_parts, dim=0).transpose(
+                            0, 1
+                        ).unsqueeze(0),
+                        torch.cat(value_parts, dim=0).transpose(
+                            0, 1
+                        ).unsqueeze(0),
+                        dropout_p=0.0,
+                        attn_mask=attention_mask,
+                    )
+                    output_segments[segment_index] = (
+                        attention.squeeze(0).transpose(0, 1)
+                    )
+        elif backend == "flash":
+            # Query views with the same source set can share one packed varlen
+            # call. In the common full-joint policy this becomes exactly one
+            # block-diagonal self-attention call for the whole local batch.
+            query_groups = {}
+            for query_view, sources in enumerate(sources_by_view):
+                query_groups.setdefault(sources, []).append(query_view)
+            for sources, query_views in query_groups.items():
+                if not sources:
+                    for sample_index in range(batch):
+                        for query_view in query_views:
+                            segment_index = (
+                                sample_index * num_views + query_view
+                            )
+                            source = query[
+                                segment_slices[sample_index][query_view]
+                            ]
+                            output_segments[segment_index] = (
+                                torch.zeros_like(source)
+                            )
+                    continue
+
+                packed_queries = []
+                packed_keys = []
+                packed_values = []
+                active_samples = []
+                query_lengths = []
+                key_lengths = []
+                for sample_index in range(batch):
+                    query_parts = [
+                        query[segment_slices[sample_index][query_view]]
+                        for query_view in query_views
+                    ]
+                    key_parts = [
+                        key[segment_slices[sample_index][source]]
+                        for source in sources
+                        if lengths[sample_index][source] > 0
+                    ]
+                    value_parts = [
+                        value[segment_slices[sample_index][source]]
+                        for source in sources
+                        if lengths[sample_index][source] > 0
+                    ]
+                    query_length = sum(
+                        lengths[sample_index][query_view]
+                        for query_view in query_views
+                    )
+                    key_length = sum(
+                        lengths[sample_index][source]
+                        for source in sources
+                    )
+                    if query_length == 0:
+                        continue
+                    if key_length == 0:
+                        for query_view, query_part in zip(
+                            query_views, query_parts
+                        ):
+                            output_segments[
+                                sample_index * num_views + query_view
+                            ] = torch.zeros_like(query_part)
+                        continue
+                    packed_queries.append(torch.cat(query_parts, dim=0))
+                    packed_keys.append(torch.cat(key_parts, dim=0))
+                    packed_values.append(torch.cat(value_parts, dim=0))
+                    active_samples.append(sample_index)
+                    query_lengths.append(query_length)
+                    key_lengths.append(key_length)
+
+                if not active_samples:
+                    continue
+                query_cumulative = [0]
+                key_cumulative = [0]
+                for query_length, key_length in zip(
+                    query_lengths, key_lengths
+                ):
+                    query_cumulative.append(
+                        query_cumulative[-1] + query_length
+                    )
+                    key_cumulative.append(
+                        key_cumulative[-1] + key_length
+                    )
+                cu_query = torch.tensor(
+                    query_cumulative,
+                    dtype=torch.int32,
+                    device=x.device,
+                )
+                cu_key = torch.tensor(
+                    key_cumulative,
+                    dtype=torch.int32,
+                    device=x.device,
+                )
+                packed_output = packed_variable_length_attention(
+                    torch.cat(packed_queries, dim=0),
+                    torch.cat(packed_keys, dim=0),
+                    torch.cat(packed_values, dim=0),
+                    cu_query,
+                    cu_key,
+                    max(query_lengths),
+                    max(key_lengths),
+                    backend="flash",
+                )
+                output_cursor = 0
+                for sample_index, query_length in zip(
+                    active_samples, query_lengths
+                ):
+                    sample_output = packed_output[
+                        output_cursor:output_cursor + query_length
+                    ]
+                    output_cursor += query_length
+                    view_cursor = 0
+                    for query_view in query_views:
+                        view_length = lengths[sample_index][query_view]
+                        output_segments[
+                            sample_index * num_views + query_view
+                        ] = sample_output[
+                            view_cursor:view_cursor + view_length
+                        ]
+                        view_cursor += view_length
+        else:
+            raise ValueError(
+                "sparse attention backend must be sdpa|flash, got "
+                f"{backend!r}"
+            )
+
+        if any(output is None for output in output_segments):
+            raise RuntimeError("sparse attention failed to produce every view")
+        output = torch.cat(output_segments, dim=0).reshape(
+            total_tokens,
+            self.dim,
+        )
+        return self.proj_drop_x(self.proj_x(output))
 
 
 class PatchPropeAttention(nn.Module):
@@ -966,7 +2429,9 @@ class PatchPropeAttention(nn.Module):
         grid_width: int,
         isolate_refs: bool = False,
         view_attention_policy: str = "legacy",
-        view_valid_mask: torch.Tensor = None,
+        view_attention_matrix=None,
+        view_key_valid_mask: torch.Tensor = None,
+        view_query_valid_mask: torch.Tensor = None,
     ) -> torch.Tensor:
         rows, tokens_per_view, channels = x.shape
         if num_views < 2:
@@ -1021,8 +2486,10 @@ class PatchPropeAttention(nn.Module):
                 num_views=num_views,
                 tokens_per_view=tokens_per_view,
                 policy=view_attention_policy,
-                view_valid_mask=view_valid_mask,
+                view_key_valid_mask=view_key_valid_mask,
+                view_query_valid_mask=view_query_valid_mask,
                 isolate_refs=isolate_refs,
+                view_attention_matrix=view_attention_matrix,
             )
         elif isolate_refs:
             # View-major tokens are [render | ref_1 | ...]. Render queries may
@@ -1067,11 +2534,15 @@ class MMDiTBlockT2I(nn.Module):
         adaLN_modulation_txt=None,
         patch_prope_attention=False,
         prope_freq_base=100.0,
+        render_query_detach_source=False,
     ):
         super().__init__()
         self.hidden_size = hidden_size
         self.groups = groups
         self.head_dim = hidden_size // groups
+        self.render_query_detach_source = bool(
+            render_query_detach_source
+        )
 
         self.norm_x1 = RMSNorm(hidden_size, eps=1e-6)
         self.norm_y1 = RMSNorm(hidden_size, eps=1e-6)
@@ -1098,6 +2569,177 @@ class MMDiTBlockT2I(nn.Module):
         self.adaLN_modulation_img = adaLN_modulation_img if adaLN_modulation_img is not None else nn.Sequential(nn.Linear(hidden_size, 6 * hidden_size, bias=True))
         self.adaLN_modulation_txt = adaLN_modulation_txt if adaLN_modulation_txt is not None else nn.Sequential(nn.Linear(hidden_size, 6 * hidden_size, bias=True))
 
+    def _dense_render_query_from_wrapped(
+        self,
+        x,
+        x_norm,
+        shift_msa_x,
+        scale_msa_x,
+        num_views,
+        wrapped_valid_mask,
+    ):
+        if num_views != 3 or x.shape[0] % num_views:
+            raise ValueError(
+                "wrapped render queries require exactly three views"
+            )
+        batch = x.shape[0] // num_views
+        expected = (batch, x.shape[1])
+        if wrapped_valid_mask is None or tuple(
+            wrapped_valid_mask.shape
+        ) != expected:
+            actual = (
+                None
+                if wrapped_valid_mask is None
+                else tuple(wrapped_valid_mask.shape)
+            )
+            raise ValueError(
+                "wrapped render-query validity must be "
+                f"{expected}, got {actual}"
+            )
+        valid = wrapped_valid_mask.to(device=x.device, dtype=torch.bool)
+        raw_views = x.reshape(
+            batch,
+            num_views,
+            x.shape[1],
+            x.shape[2],
+        )
+        normalized_views = x_norm.reshape_as(raw_views)
+        render_shift = shift_msa_x.reshape(
+            batch,
+            num_views,
+            1,
+            x.shape[2],
+        )[:, 0]
+        render_scale = scale_msa_x.reshape(
+            batch,
+            num_views,
+            1,
+            x.shape[2],
+        )[:, 0]
+        # Invalid wrapped tokens must not enter normalization: torch.where can
+        # otherwise propagate NaNs from the unselected branch during backward.
+        wrapped_source = raw_views[:, -1]
+        if self.render_query_detach_source:
+            wrapped_source = wrapped_source.detach()
+        wrapped_safe = torch.where(
+            valid.unsqueeze(-1),
+            wrapped_source,
+            torch.zeros_like(wrapped_source),
+        )
+        wrapped_for_render = apply_adaln(
+            self.norm_x1(wrapped_safe),
+            render_shift,
+            render_scale,
+        )
+        return torch.where(
+            valid.unsqueeze(-1),
+            wrapped_for_render,
+            normalized_views[:, 0],
+        )
+
+    def _sparse_render_query_from_wrapped(
+        self,
+        x_views,
+        normalized,
+        modulations,
+        view_token_indices,
+    ):
+        if len(x_views) != 3 or view_token_indices is None:
+            raise ValueError(
+                "sparse wrapped render queries require three indexed views"
+            )
+        wrapped_indices = view_token_indices[-1]
+        if wrapped_indices.shape != (x_views[-1].shape[1],):
+            raise ValueError(
+                "wrapped sparse token indices do not match token count"
+            )
+        render_shift, render_scale = modulations[0][:2]
+        wrapped_source = x_views[-1]
+        if self.render_query_detach_source:
+            wrapped_source = wrapped_source.detach()
+        wrapped_for_render = apply_adaln(
+            self.norm_x1(wrapped_source),
+            render_shift,
+            render_scale,
+        )
+        render_query_mask = torch.zeros(
+            1,
+            x_views[0].shape[1],
+            dtype=torch.bool,
+            device=x_views[0].device,
+        ).index_fill(1, wrapped_indices, True)
+        return (
+            normalized[0].index_copy(
+                1,
+                wrapped_indices,
+                wrapped_for_render,
+            ),
+            render_query_mask,
+        )
+
+    def _packed_render_queries_from_wrapped(
+        self,
+        x,
+        normalized,
+        modulation,
+        view_lengths,
+        view_token_indices,
+    ):
+        batch = len(view_lengths)
+        if batch < 1 or any(len(lengths) != 3 for lengths in view_lengths):
+            raise ValueError(
+                "packed wrapped render queries require three views per sample"
+            )
+        if view_token_indices is None or len(view_token_indices) != batch:
+            raise ValueError(
+                "packed wrapped render queries require per-sample indices"
+            )
+        shift_msa, scale_msa = modulation[:2]
+        outputs = []
+        masks = []
+        cursor = 0
+        for sample_index, lengths in enumerate(view_lengths):
+            render_length, reference_length, wrapped_length = (
+                int(length) for length in lengths
+            )
+            render_slice = slice(cursor, cursor + render_length)
+            cursor += render_length
+            cursor += reference_length
+            wrapped_slice = slice(cursor, cursor + wrapped_length)
+            cursor += wrapped_length
+            wrapped_indices = view_token_indices[sample_index][-1]
+            if wrapped_indices.shape != (wrapped_length,):
+                raise ValueError(
+                    "packed wrapped token indices do not match token count"
+                )
+            render_shift = shift_msa[sample_index * 3]
+            render_scale = scale_msa[sample_index * 3]
+            wrapped_source = x[wrapped_slice]
+            if self.render_query_detach_source:
+                wrapped_source = wrapped_source.detach()
+            wrapped_for_render = apply_adaln(
+                self.norm_x1(wrapped_source),
+                render_shift,
+                render_scale,
+            )
+            outputs.append(
+                normalized[render_slice].index_copy(
+                    0,
+                    wrapped_indices,
+                    wrapped_for_render,
+                )
+            )
+            masks.append(torch.zeros(
+                render_length,
+                dtype=torch.bool,
+                device=x.device,
+            ).index_fill(0, wrapped_indices, True))
+        if cursor != x.shape[0]:
+            raise ValueError(
+                "packed wrapped query layout does not cover every token"
+            )
+        return tuple(outputs), tuple(masks)
+
     def forward(
         self,
         x,
@@ -1110,7 +2752,18 @@ class MMDiTBlockT2I(nn.Module):
         joint_views=True,
         isolate_refs=False,
         view_attention_policy="legacy",
-        view_valid_mask=None,
+        view_attention_matrix=None,
+        view_key_valid_mask=None,
+        view_query_valid_mask=None,
+        wrapped_reference_view=False,
+        reference_attention_mode="global",
+        wrapped_attention_mode="global",
+        patch_correspondence_indices=None,
+        patch_correspondence_valid=None,
+        local_neighbourhood=3,
+        local_attention_logit_bias=0.0,
+        render_query_from_wrapped=False,
+        wrapped_render_query_valid_mask=None,
         prope_w2cs=None,
         prope_intrinsics=None,
         grid_height=None,
@@ -1127,6 +2780,18 @@ class MMDiTBlockT2I(nn.Module):
 
         x_norm = apply_adaln(self.norm_x1(x), shift_msa_x, scale_msa_x)
         y_norm = apply_adaln(self.norm_y1(y), shift_msa_y, scale_msa_y) if text_on else None
+        render_query_x = None
+        render_query_mask = None
+        if render_query_from_wrapped:
+            render_query_x = self._dense_render_query_from_wrapped(
+                x,
+                x_norm,
+                shift_msa_x,
+                scale_msa_x,
+                num_views,
+                wrapped_render_query_valid_mask,
+            )
+            render_query_mask = wrapped_render_query_valid_mask
         attn_x, attn_y = self.attn(
             x_norm,
             y_norm,
@@ -1137,7 +2802,19 @@ class MMDiTBlockT2I(nn.Module):
             joint_views,
             isolate_refs,
             view_attention_policy,
-            view_valid_mask,
+            view_attention_matrix,
+            view_key_valid_mask,
+            view_query_valid_mask,
+            wrapped_reference_view,
+            reference_attention_mode,
+            wrapped_attention_mode,
+            patch_correspondence_indices,
+            patch_correspondence_valid,
+            grid_width,
+            local_neighbourhood,
+            local_attention_logit_bias,
+            render_query_x,
+            render_query_mask,
         )
         x = x + gate_msa_x * attn_x
         if self.patch_prope_attention is not None:
@@ -1159,7 +2836,9 @@ class MMDiTBlockT2I(nn.Module):
                 grid_width,
                 isolate_refs=isolate_refs,
                 view_attention_policy=view_attention_policy,
-                view_valid_mask=view_valid_mask,
+                view_attention_matrix=view_attention_matrix,
+                view_key_valid_mask=view_key_valid_mask,
+                view_query_valid_mask=view_query_valid_mask,
             )
         x = x + gate_mlp_x * self.mlp_x(apply_adaln(self.norm_x2(x), shift_mlp_x, scale_mlp_x))
         if not text_on:
@@ -1168,6 +2847,184 @@ class MMDiTBlockT2I(nn.Module):
         y = y + gate_msa_y * attn_y
         y = y + gate_mlp_y * self.mlp_y(apply_adaln(self.norm_y2(y), shift_mlp_y, scale_mlp_y))
         return x, y
+
+    def forward_sparse_views(
+        self,
+        x_views,
+        conditions,
+        pos_views,
+        *,
+        view_attention_policy,
+        view_attention_matrix=None,
+        view_token_indices=None,
+        wrapped_reference_view=False,
+        reference_attention_mode="global",
+        wrapped_attention_mode="global",
+        patch_correspondence_indices=None,
+        patch_correspondence_valid=None,
+        dense_tokens_per_view=None,
+        grid_width=None,
+        local_neighbourhood=3,
+        local_attention_logit_bias=0.0,
+        render_query_from_wrapped=False,
+    ):
+        """Patch block for image-only, per-rank batch-one ragged views."""
+        if len(x_views) != conditions.shape[0]:
+            raise ValueError(
+                "one conditioning row is required per sparse image view"
+            )
+        normalized = []
+        modulations = []
+        for index, view in enumerate(x_views):
+            modulation = self.adaLN_modulation_img(
+                conditions[index:index + 1]
+            ).chunk(6, dim=-1)
+            modulations.append(modulation)
+            shift_msa, scale_msa = modulation[:2]
+            normalized.append(
+                apply_adaln(self.norm_x1(view), shift_msa, scale_msa)
+            )
+        render_query_x = None
+        render_query_mask = None
+        if render_query_from_wrapped:
+            (
+                render_query_x,
+                render_query_mask,
+            ) = self._sparse_render_query_from_wrapped(
+                x_views,
+                normalized,
+                modulations,
+                view_token_indices,
+            )
+        attention = self.attn.forward_sparse_views(
+            normalized,
+            pos_views,
+            policy=view_attention_policy,
+            view_attention_matrix=view_attention_matrix,
+            view_token_indices=view_token_indices,
+            wrapped_reference_view=wrapped_reference_view,
+            reference_attention_mode=reference_attention_mode,
+            wrapped_attention_mode=wrapped_attention_mode,
+            patch_correspondence_indices=patch_correspondence_indices,
+            patch_correspondence_valid=patch_correspondence_valid,
+            dense_tokens_per_view=dense_tokens_per_view,
+            grid_width=grid_width,
+            local_neighbourhood=local_neighbourhood,
+            local_attention_logit_bias=local_attention_logit_bias,
+            render_query_x=render_query_x,
+            render_query_mask=render_query_mask,
+        )
+        outputs = []
+        for view, attention_output, modulation in zip(
+            x_views,
+            attention,
+            modulations,
+        ):
+            (
+                _,
+                _,
+                gate_msa,
+                shift_mlp,
+                scale_mlp,
+                gate_mlp,
+            ) = modulation
+            view = view + gate_msa * attention_output
+            view = view + gate_mlp * self.mlp_x(
+                apply_adaln(
+                    self.norm_x2(view),
+                    shift_mlp,
+                    scale_mlp,
+                )
+            )
+            outputs.append(view)
+        return outputs
+
+    def forward_sparse_packed(
+        self,
+        x: torch.Tensor,
+        conditions: torch.Tensor,
+        pos: torch.Tensor,
+        view_lengths,
+        token_condition_indices: torch.Tensor,
+        *,
+        view_attention_policy: str,
+        view_attention_matrix=None,
+        attention_backend: str,
+        view_token_indices=None,
+        wrapped_reference_view=False,
+        reference_attention_mode="global",
+        wrapped_attention_mode="global",
+        patch_correspondence_indices=None,
+        patch_correspondence_valid=None,
+        dense_tokens_per_view=None,
+        grid_width=None,
+        local_neighbourhood=3,
+        local_attention_logit_bias=0.0,
+        render_query_from_wrapped=False,
+    ) -> torch.Tensor:
+        """Patch block for batch-aware packed ragged image views."""
+        if x.dim() != 2:
+            raise ValueError("packed sparse block input must be [tokens,C]")
+        if token_condition_indices.shape != (x.shape[0],):
+            raise ValueError(
+                "one conditioning-row index is required per packed token"
+            )
+        modulation = self.adaLN_modulation_img(conditions).chunk(6, dim=-1)
+        packed_modulation = [
+            part.squeeze(1).index_select(0, token_condition_indices)
+            for part in modulation
+        ]
+        (
+            shift_msa,
+            scale_msa,
+            gate_msa,
+            shift_mlp,
+            scale_mlp,
+            gate_mlp,
+        ) = packed_modulation
+        normalized = apply_adaln(
+            self.norm_x1(x),
+            shift_msa,
+            scale_msa,
+        )
+        render_query_x = None
+        render_query_mask = None
+        if render_query_from_wrapped:
+            (
+                render_query_x,
+                render_query_mask,
+            ) = self._packed_render_queries_from_wrapped(
+                x,
+                normalized,
+                modulation,
+                view_lengths,
+                view_token_indices,
+            )
+        attention = self.attn.forward_sparse_packed(
+            normalized,
+            pos,
+            view_lengths,
+            policy=view_attention_policy,
+            view_attention_matrix=view_attention_matrix,
+            backend=attention_backend,
+            view_token_indices=view_token_indices,
+            wrapped_reference_view=wrapped_reference_view,
+            reference_attention_mode=reference_attention_mode,
+            wrapped_attention_mode=wrapped_attention_mode,
+            patch_correspondence_indices=patch_correspondence_indices,
+            patch_correspondence_valid=patch_correspondence_valid,
+            dense_tokens_per_view=dense_tokens_per_view,
+            grid_width=grid_width,
+            local_neighbourhood=local_neighbourhood,
+            local_attention_logit_bias=local_attention_logit_bias,
+            render_query_x=render_query_x,
+            render_query_mask=render_query_mask,
+        )
+        x = x + gate_msa * attention
+        x = x + gate_mlp * self.mlp_x(
+            apply_adaln(self.norm_x2(x), shift_mlp, scale_mlp)
+        )
+        return x
 
 
 class PixDiT_T2I(nn.Module):
@@ -1198,6 +3055,10 @@ class PixDiT_T2I(nn.Module):
         patch_correspondence_fusion: str = "residual_mean",
         patch_correspondence_weighting: str = "support",
         patch_correspondence_include_render: bool = True,
+        patch_reference_attention_mode: str = "global",
+        patch_wrapped_attention_mode: str = "global",
+        patch_local_attention_neighbourhood: int = 3,
+        patch_local_attention_logit_bias: float = 0.0,
         patch_grid_fusion_enabled: bool = False,
         patch_grid_fusion_block: int = 14,
         patch_grid_fusion_neighborhood: int = 1,
@@ -1210,7 +3071,27 @@ class PixDiT_T2I(nn.Module):
         prope_freq_base: float = 100.0,
         wrapped_reference_view_enabled: bool = False,
         wrapped_reference_patch_valid_fraction: float = 0.5,
+        patch_render_query_source: str = "render",
+        patch_render_query_detach_source: bool = False,
+        wrapped_reference_query_mask: str = "valid_only",
+        wrapped_reference_key_mask: str = "valid_only",
+        wrapped_reference_sparse_tokens: bool = False,
+        wrapped_reference_sparse_attention_backend: str = "sdpa",
+        wrapped_reference_flow_apply_mask: str = "none",
+        wrapped_reference_transplant_enabled: bool = False,
+        wrapped_reference_transplant_block: int = 14,
+        wrapped_reference_transplant_valid_fraction: float = 0.5,
+        wrapped_reference_transplant_confidence: float = 0.75,
+        patch_skip_enabled: bool = False,
+        patch_skip_connections: str = "1:14,2:13,3:12,4:11,5:10",
+        patch_skip_default_gate: str = "scalar",
+        patch_skip_token_hidden_dim: int = 128,
+        patch_skip_norm: bool = True,
         view_attention_policy: str = "legacy",
+        view_attention_matrix: str = "",
+        render_pit_enabled: bool = True,
+        pit_attention_mode: str = "full",
+        reference_pit_enabled: bool = True,
         ref_output_enabled: bool = False,
         depth_channel_enabled: bool = False,
         depth_channel_dim: int = 1,
@@ -1236,6 +3117,18 @@ class PixDiT_T2I(nn.Module):
         self.patch_correspondence_enabled = bool(
             patch_correspondence_enabled
         )
+        self.patch_reference_attention_mode = str(
+            patch_reference_attention_mode
+        ).lower()
+        self.patch_wrapped_attention_mode = str(
+            patch_wrapped_attention_mode
+        ).lower()
+        self.patch_local_attention_neighbourhood = int(
+            patch_local_attention_neighbourhood
+        )
+        self.patch_local_attention_logit_bias = float(
+            patch_local_attention_logit_bias
+        )
         self.patch_grid_fusion_enabled = bool(patch_grid_fusion_enabled)
         self.patch_grid_fusion_block = int(patch_grid_fusion_block)
         self.patch_grid_fusion_isolate_reference = bool(
@@ -1251,11 +3144,59 @@ class PixDiT_T2I(nn.Module):
         self.wrapped_reference_patch_valid_fraction = float(
             wrapped_reference_patch_valid_fraction
         )
+        self.patch_render_query_source = str(
+            patch_render_query_source
+        ).lower()
+        self.patch_render_query_detach_source = bool(
+            patch_render_query_detach_source
+        )
+        self.wrapped_reference_query_mask = str(
+            wrapped_reference_query_mask
+        )
+        self.wrapped_reference_key_mask = str(
+            wrapped_reference_key_mask
+        )
+        self.wrapped_reference_sparse_tokens = bool(
+            wrapped_reference_sparse_tokens
+        )
+        self.wrapped_reference_sparse_attention_backend = str(
+            wrapped_reference_sparse_attention_backend
+        ).lower()
+        self.wrapped_reference_flow_apply_mask = str(
+            wrapped_reference_flow_apply_mask
+        )
+        self.wrapped_reference_transplant_enabled = bool(
+            wrapped_reference_transplant_enabled
+        )
+        self.wrapped_reference_transplant_block = int(
+            wrapped_reference_transplant_block
+        )
+        self.wrapped_reference_transplant_valid_fraction = float(
+            wrapped_reference_transplant_valid_fraction
+        )
+        self.wrapped_reference_transplant_confidence = float(
+            wrapped_reference_transplant_confidence
+        )
+        self.patch_skip_enabled = bool(patch_skip_enabled)
         self.view_attention_policy = str(view_attention_policy)
+        self.view_attention_matrix_spec = str(view_attention_matrix)
+        self.view_attention_matrix = None
+        self.render_pit_enabled = bool(render_pit_enabled)
+        self.pit_attention_mode = str(pit_attention_mode).lower()
+        if self.pit_attention_mode not in ("full", "mlp_only"):
+            raise ValueError(
+                "pit_attention_mode must be full|mlp_only, got "
+                f"{pit_attention_mode!r}"
+            )
+        self.reference_pit_enabled = bool(reference_pit_enabled)
         # Reference-output auxiliary mode: reference tokens are isolated from render/text tokens
         # (see MMDiTJointAttention), and reference pixel features can be aligned onto the render
         # grid and decoded by the shared final_layer. No parameters are added.
         self.ref_output_enabled = bool(ref_output_enabled)
+        if self.ref_output_enabled and not self.reference_pit_enabled:
+            raise ValueError(
+                "reference-output mode requires reference PiT"
+            )
         if self.ref_output_enabled and self.patch_correspondence_enabled:
             raise ValueError(
                 "ref_output_enabled is incompatible with embedding-level patch correspondence "
@@ -1273,6 +3214,60 @@ class PixDiT_T2I(nn.Module):
             raise ValueError(
                 "patch PRoPE attention is incompatible with embedding-level "
                 "patch correspondence pooling"
+            )
+        if (
+            self.patch_reference_attention_mode
+            not in PATCH_REFERENCE_ATTENTION_MODES
+        ):
+            raise ValueError(
+                "patch reference attention mode must be "
+                "global|correspondence"
+            )
+        if (
+            self.patch_wrapped_attention_mode
+            not in PATCH_WRAPPED_ATTENTION_MODES
+        ):
+            raise ValueError(
+                "patch wrapped attention mode must be global|aligned"
+            )
+        if (
+            self.patch_local_attention_neighbourhood < 1
+            or self.patch_local_attention_neighbourhood % 2 == 0
+        ):
+            raise ValueError(
+                "patch local attention neighbourhood must be a positive "
+                "odd integer"
+            )
+        if (
+            not math.isfinite(self.patch_local_attention_logit_bias)
+            or self.patch_local_attention_logit_bias < 0.0
+        ):
+            raise ValueError(
+                "patch local attention logit bias must be finite and >= 0"
+            )
+        if (
+            self.patch_local_attention_logit_bias > 0.0
+            and self.patch_reference_attention_mode == "global"
+            and self.patch_wrapped_attention_mode == "global"
+        ):
+            raise ValueError(
+                "patch local attention logit bias requires correspondence "
+                "reference attention and/or aligned wrapped attention"
+            )
+        if (
+            self.patch_wrapped_attention_mode == "aligned"
+            and not self.wrapped_reference_view_enabled
+        ):
+            raise ValueError(
+                "aligned wrapped attention requires wrapped-reference view"
+            )
+        if (
+            self.patch_reference_attention_mode == "correspondence"
+            and self.patch_correspondence_enabled
+        ):
+            raise ValueError(
+                "correspondence-local attention is incompatible with "
+                "embedding-level patch correspondence pooling"
             )
         if self.wrapped_reference_view_enabled and self.patch_grid_fusion_enabled:
             raise ValueError(
@@ -1295,9 +3290,21 @@ class PixDiT_T2I(nn.Module):
             "dual_restore",
             "render_all",
             "joint",
+            "directed_reference",
+            "custom",
         ):
             raise ValueError(
                 f"unknown view attention policy {self.view_attention_policy!r}"
+            )
+        if self.view_attention_policy == "custom":
+            self.view_attention_matrix = parse_view_attention_matrix(
+                self.view_attention_matrix_spec,
+                3,
+            )
+        elif self.view_attention_matrix_spec.strip():
+            raise ValueError(
+                "view_attention_matrix is only valid when "
+                "view_attention_policy='custom'"
             )
         if (
             self.wrapped_reference_view_enabled
@@ -1320,6 +3327,172 @@ class PixDiT_T2I(nn.Module):
             raise ValueError(
                 "wrapped-reference patch-valid fraction must be in (0,1]"
             )
+        if self.patch_render_query_source not in (
+            "render",
+            "wrapped_valid",
+            "wrapped_fixed_valid",
+        ):
+            raise ValueError(
+                "patch render query source must be "
+                "render|wrapped_valid|wrapped_fixed_valid, got "
+                f"{self.patch_render_query_source!r}"
+            )
+        if (
+            self.patch_render_query_source in (
+                "wrapped_valid",
+                "wrapped_fixed_valid",
+            )
+            and not self.wrapped_reference_view_enabled
+        ):
+            raise ValueError(
+                "wrapped render queries require wrapped-reference view"
+            )
+        if (
+            self.patch_render_query_detach_source
+            and self.patch_render_query_source == "render"
+        ):
+            raise ValueError(
+                "patch render query source detachment requires "
+                "wrapped_valid or wrapped_fixed_valid"
+            )
+        for name, value in (
+            (
+                "wrapped_reference_query_mask",
+                self.wrapped_reference_query_mask,
+            ),
+            (
+                "wrapped_reference_key_mask",
+                self.wrapped_reference_key_mask,
+            ),
+        ):
+            if value not in ("valid_only", "all"):
+                raise ValueError(
+                    f"{name} must be valid_only|all, got {value!r}"
+                )
+        if self.wrapped_reference_flow_apply_mask not in (
+            "none",
+            "valid_pixels",
+            "valid_patches",
+        ):
+            raise ValueError(
+                "wrapped_reference_flow_apply_mask must be "
+                "none|valid_pixels|valid_patches, got "
+                f"{self.wrapped_reference_flow_apply_mask!r}"
+            )
+        if self.wrapped_reference_sparse_tokens:
+            if not self.wrapped_reference_view_enabled:
+                raise ValueError(
+                    "sparse wrapped tokens require wrapped-reference view"
+                )
+            if self.wrapped_reference_query_mask != "valid_only":
+                raise ValueError(
+                    "sparse wrapped tokens require valid_only wrapped queries"
+                )
+            if self.wrapped_reference_key_mask != "valid_only":
+                raise ValueError(
+                    "sparse wrapped tokens require valid_only wrapped keys"
+                )
+            if self.wrapped_reference_flow_apply_mask != "valid_patches":
+                raise ValueError(
+                    "sparse wrapped tokens require valid_patches flow mask"
+                )
+            if self.wrapped_reference_sparse_attention_backend not in (
+                "sdpa",
+                "flash",
+            ):
+                raise ValueError(
+                    "wrapped-reference sparse attention backend must be "
+                    "sdpa|flash, got "
+                    f"{self.wrapped_reference_sparse_attention_backend!r}"
+                )
+            if (
+                (
+                    self.patch_reference_attention_mode != "global"
+                    or self.patch_wrapped_attention_mode != "global"
+                )
+                and self.wrapped_reference_sparse_attention_backend != "sdpa"
+            ):
+                raise ValueError(
+                    "local patch attention with sparse wrapped tokens "
+                    "requires the sdpa backend"
+                )
+            sparse_incompatible = {
+                "patch_geometry": self.patch_geometry_enabled,
+                "patch_correspondence": self.patch_correspondence_enabled,
+                "patch_grid_fusion": self.patch_grid_fusion_enabled,
+                "patch_prope_attention": self.patch_prope_attention_enabled,
+                "patch_skips": self.patch_skip_enabled,
+                "wrapped_transplant": (
+                    self.wrapped_reference_transplant_enabled
+                ),
+                "reference_output": self.ref_output_enabled,
+                "depth_channel": bool(depth_channel_enabled),
+            }
+            enabled = [
+                name
+                for name, active in sparse_incompatible.items()
+                if active
+            ]
+            if enabled:
+                raise ValueError(
+                    "sparse wrapped tokens are incompatible with "
+                    + ", ".join(enabled)
+                )
+            if (
+                self.view_attention_policy == "custom"
+                and any(row[-1] == "all" for row in self.view_attention_matrix)
+            ):
+                raise ValueError(
+                    "sparse wrapped tokens require the wrapped key column "
+                    "of the custom attention matrix to use none|valid_only"
+                )
+        elif self.wrapped_reference_sparse_attention_backend != "sdpa":
+            raise ValueError(
+                "wrapped_reference_sparse_attention_backend is only active "
+                "when wrapped_reference_sparse_tokens=True"
+            )
+        if (
+            not self.render_pit_enabled
+            and not self.wrapped_reference_view_enabled
+        ):
+            raise ValueError(
+                "disabling render PiT currently requires the wrapped-reference "
+                "view so at least one primary output row remains"
+            )
+        if self.wrapped_reference_transplant_enabled:
+            if not self.wrapped_reference_view_enabled:
+                raise ValueError(
+                    "wrapped-reference transplant requires the "
+                    "wrapped-reference view"
+                )
+            if not (
+                1
+                <= self.wrapped_reference_transplant_block
+                <= self.patch_depth
+            ):
+                raise ValueError(
+                    "wrapped_reference_transplant_block must be in "
+                    f"[1,{self.patch_depth}], got "
+                    f"{self.wrapped_reference_transplant_block}"
+                )
+            if not (
+                0.0
+                < self.wrapped_reference_transplant_valid_fraction
+                <= 1.0
+            ):
+                raise ValueError(
+                    "wrapped-reference transplant valid fraction must be "
+                    "in (0,1]"
+                )
+            if not (
+                0.0
+                <= self.wrapped_reference_transplant_confidence
+                <= 1.0
+            ):
+                raise ValueError(
+                    "wrapped-reference transplant confidence must be in "
+                    "[0,1]"
+                )
         if self.patch_grid_fusion_enabled and self.ref_output_enabled:
             raise ValueError(
                 "patch-grid fusion is incompatible with the auxiliary reference-output target"
@@ -1333,6 +3506,8 @@ class PixDiT_T2I(nn.Module):
             )
         self.last_ref_output = None
         self.last_patch_grid_fusion = None
+        self.last_wrapped_reference_transplant = None
+        self.last_patch_skips = None
         self.depth_channel_enabled = bool(depth_channel_enabled)
         self.depth_channel_dim = int(depth_channel_dim)
         if self.depth_channel_enabled and self.depth_channel_dim < 1:
@@ -1357,9 +3532,22 @@ class PixDiT_T2I(nn.Module):
                 adaLN_modulation_txt=self._shared_cond_adaln_txt,
                 patch_prope_attention=self.patch_prope_attention_enabled,
                 prope_freq_base=self.prope_freq_base,
+                render_query_detach_source=(
+                    self.patch_render_query_detach_source
+                ),
             )
             for _ in range(self.patch_depth)
         ])
+        self.patch_skip_router = None
+        if self.patch_skip_enabled:
+            self.patch_skip_router = PatchSkipRouter(
+                self.hidden_size,
+                self.patch_depth,
+                patch_skip_connections,
+                default_gate=patch_skip_default_gate,
+                token_hidden_dim=patch_skip_token_hidden_dim,
+                normalize=patch_skip_norm,
+            )
         self.text_refine_blocks = None
         self.pixel_attn_hidden_size = (
             int(pixel_attn_hidden_size) if pixel_attn_hidden_size is not None else self.hidden_size
@@ -1377,6 +3565,7 @@ class PixDiT_T2I(nn.Module):
                     attn_num_heads=self.pixel_num_groups,
                     rope_fn=precompute_freqs_cis_2d,
                     adaln_post_modulation=self.pit_adaln_post_modulation,
+                    attention_mode=self.pit_attention_mode,
                 )
                 for _ in range(self.pixel_depth)
             ]
@@ -1686,6 +3875,884 @@ class PixDiT_T2I(nn.Module):
         view_valid[:, -1] = wrapped_valid
         return view_valid
 
+    def _prepare_local_attention_correspondence(
+        self,
+        indices: torch.Tensor,
+        valid: torch.Tensor,
+        model_rows: int,
+        num_views: int,
+        token_count: int,
+        device,
+    ):
+        """Normalize dataset correspondence to the model/CFG sample batch."""
+        if self.patch_reference_attention_mode != "correspondence":
+            return None, None
+        if indices is None or valid is None:
+            raise ValueError(
+                "correspondence-local reference attention requires "
+                "patch_correspondence_indices and patch_correspondence_valid"
+            )
+        samples = model_rows // num_views
+        num_refs = num_views - 1 - int(
+            self.wrapped_reference_view_enabled
+        )
+        indices = PatchCorrespondenceFusion._prepare(
+            indices,
+            samples=samples,
+            num_refs=num_refs,
+            token_count=token_count,
+            name="patch_correspondence_indices",
+        ).to(device=device, dtype=torch.long)
+        valid = PatchCorrespondenceFusion._prepare(
+            valid,
+            samples=samples,
+            num_refs=num_refs,
+            token_count=token_count,
+            name="patch_correspondence_valid",
+        ).to(device=device, dtype=torch.bool)
+        return indices, valid
+
+    def _prepare_view_attention_masks(
+        self,
+        wrapped_validity: torch.Tensor,
+        model_rows: int,
+        num_views: int,
+        height: int,
+        width: int,
+        device,
+    ):
+        """Apply independent query/key policies to geometric patch validity."""
+        geometric_valid_mask = self._prepare_view_valid_mask(
+            wrapped_validity,
+            model_rows,
+            num_views,
+            height,
+            width,
+            device,
+        )
+        if self.view_attention_policy == "custom":
+            # A custom matrix chooses all vs valid_only independently for each
+            # query->key edge, so preserve the raw geometric mask here.
+            key_valid_mask = geometric_valid_mask
+        else:
+            key_valid_mask = (
+                geometric_valid_mask
+                if self.wrapped_reference_key_mask == "valid_only"
+                else torch.ones_like(geometric_valid_mask)
+            )
+        query_valid_mask = (
+            geometric_valid_mask
+            if self.wrapped_reference_query_mask == "valid_only"
+            else torch.ones_like(geometric_valid_mask)
+        )
+        return key_valid_mask, query_valid_mask, geometric_valid_mask
+
+    def _prepare_wrapped_flow_pixel_mask(
+        self,
+        wrapped_validity: torch.Tensor,
+        model_rows: int,
+        num_views: int,
+        height: int,
+        width: int,
+        device,
+    ):
+        """Build the independent pixel mask applied to wrapped velocity."""
+        mode = self.wrapped_reference_flow_apply_mask
+        if mode == "none":
+            return None
+        if wrapped_validity.dim() == 3:
+            wrapped_validity = wrapped_validity.unsqueeze(1)
+        model_batch = model_rows // num_views
+        validity_batch = wrapped_validity.shape[0]
+        if model_batch % validity_batch:
+            raise ValueError(
+                f"wrapped validity batch {validity_batch} does not divide "
+                f"model batch {model_batch}"
+            )
+        if validity_batch != model_batch:
+            wrapped_validity = wrapped_validity.repeat(
+                model_batch // validity_batch, 1, 1, 1
+            )
+        wrapped_validity = wrapped_validity.to(device=device)
+        if mode == "valid_pixels":
+            return wrapped_validity > 0
+        patch_valid = self._prepare_view_valid_mask(
+            wrapped_validity,
+            model_rows,
+            num_views,
+            height,
+            width,
+            device,
+        )[:, -1]
+        patch_valid = patch_valid.view(
+            model_batch,
+            1,
+            height // self.patch_size,
+            width // self.patch_size,
+        )
+        return F.interpolate(
+            patch_valid.float(),
+            size=(height, width),
+            mode="nearest",
+        ).bool()
+
+    def _prepare_wrapped_reference_transplant_mask(
+        self,
+        wrapped_validity: torch.Tensor,
+        wrapped_confidence: torch.Tensor,
+        model_rows: int,
+        num_views: int,
+        height: int,
+        width: int,
+        device,
+    ) -> torch.Tensor:
+        if wrapped_confidence is None:
+            raise ValueError(
+                "wrapped-reference transplant requires "
+                "wrapped_reference_confidence"
+            )
+        if wrapped_confidence.dim() == 3:
+            wrapped_confidence = wrapped_confidence.unsqueeze(1)
+        if wrapped_confidence.dim() != 4 or wrapped_confidence.shape[1] != 1:
+            raise ValueError(
+                "wrapped_reference_confidence must be [B,1,H,W], got "
+                f"{tuple(wrapped_confidence.shape)}"
+            )
+        if tuple(wrapped_confidence.shape[-2:]) != (height, width):
+            raise ValueError(
+                "wrapped-reference confidence spatial shape "
+                f"{tuple(wrapped_confidence.shape[-2:])} != {(height, width)}"
+            )
+        if wrapped_validity.dim() == 3:
+            wrapped_validity = wrapped_validity.unsqueeze(1)
+        model_batch = model_rows // num_views
+        confidence_batch = wrapped_confidence.shape[0]
+        validity_batch = wrapped_validity.shape[0]
+        if model_batch % confidence_batch or model_batch % validity_batch:
+            raise ValueError(
+                "wrapped confidence/validity batch does not divide model batch"
+            )
+        if confidence_batch != model_batch:
+            wrapped_confidence = wrapped_confidence.repeat(
+                model_batch // confidence_batch, 1, 1, 1
+            )
+        if validity_batch != model_batch:
+            wrapped_validity = wrapped_validity.repeat(
+                model_batch // validity_batch, 1, 1, 1
+            )
+        validity = wrapped_validity.to(device=device, dtype=torch.float32)
+        confidence = wrapped_confidence.to(
+            device=device, dtype=torch.float32
+        ).clamp(0.0, 1.0)
+        valid_fraction = F.avg_pool2d(
+            validity,
+            kernel_size=self.patch_size,
+            stride=self.patch_size,
+        ).flatten(1)
+        confidence_sum = F.avg_pool2d(
+            confidence * validity,
+            kernel_size=self.patch_size,
+            stride=self.patch_size,
+        ).flatten(1)
+        mean_valid_confidence = confidence_sum / valid_fraction.clamp_min(
+            1.0 / float(self.patch_size * self.patch_size)
+        )
+        supported = (
+            valid_fraction
+            >= self.wrapped_reference_transplant_valid_fraction
+        )
+        selected = supported & (
+            mean_valid_confidence
+            >= self.wrapped_reference_transplant_confidence
+        )
+        self.last_wrapped_reference_transplant = {
+            "selected": selected.detach(),
+            "supported": supported.detach(),
+            "mean_valid_confidence": mean_valid_confidence.detach(),
+            "valid_fraction": valid_fraction.detach(),
+        }
+        return selected
+
+    def _transplant_wrapped_reference_tokens(
+        self,
+        states: torch.Tensor,
+        selected: torch.Tensor,
+        model_rows: int,
+        num_views: int,
+        tokens_per_view: int,
+    ) -> torch.Tensor:
+        """Hard-copy selected wrapped tokens into the render row.
+
+        The wrapped source is intentionally not detached: during training the
+        render loss supervises the selected wrapped-token pathway.
+        """
+        model_batch = model_rows // num_views
+        view_states = states.reshape(
+            model_batch,
+            num_views,
+            tokens_per_view,
+            self.hidden_size,
+        )
+        transplanted_render = torch.where(
+            selected.unsqueeze(-1),
+            view_states[:, -1],
+            view_states[:, 0],
+        )
+        return torch.cat(
+            [
+                transplanted_render.unsqueeze(1),
+                view_states[:, 1:],
+            ],
+            dim=1,
+        ).reshape(model_rows, tokens_per_view, self.hidden_size)
+
+    @staticmethod
+    def _densify_sparse_patch_views(
+        view_states,
+        wrapped_indices: torch.Tensor,
+        tokens_per_dense_view: int,
+    ) -> torch.Tensor:
+        """Return the conventional ``[V,L,C]`` diagnostic representation."""
+        if len(view_states) != 3:
+            raise ValueError("sparse wrapped mode requires exactly three views")
+        dense_wrapped = view_states[-1].new_zeros(
+            1,
+            tokens_per_dense_view,
+            view_states[-1].shape[-1],
+        ).index_copy(1, wrapped_indices, view_states[-1])
+        return torch.cat(
+            [view_states[0], view_states[1], dense_wrapped],
+            dim=0,
+        )
+
+    def _decode_selected_pixel_patches(
+        self,
+        pixel_features: torch.Tensor,
+        patch_indices: torch.Tensor,
+        tokens_per_dense_view: int,
+        height: int,
+        width: int,
+    ) -> torch.Tensor:
+        """Decode selected patches and scatter them into a dense zero field."""
+        predictions = self.final_layer(pixel_features)
+        dense = predictions.new_zeros(
+            tokens_per_dense_view,
+            self.patch_size * self.patch_size,
+            self.out_channels,
+        ).index_copy(0, patch_indices, predictions)
+        return self._fold_pixel_predictions(
+            dense,
+            1,
+            tokens_per_dense_view,
+            height,
+            width,
+        )
+
+    def _forward_sparse_wrapped_single(
+        self,
+        x: torch.Tensor,
+        t_emb: torch.Tensor,
+        condition: torch.Tensor,
+        x_patches: torch.Tensor,
+        pos: torch.Tensor,
+        view_key_valid_mask: torch.Tensor,
+        view_query_valid_mask: torch.Tensor,
+        patch_correspondence_indices: torch.Tensor,
+        patch_correspondence_valid: torch.Tensor,
+        height: int,
+        width: int,
+    ) -> torch.Tensor:
+        """Original single-sample SDPA path, retained as a reference oracle."""
+        model_rows = x.shape[0]
+        num_views = 3
+        if model_rows != num_views:
+            raise ValueError(
+                "sparse wrapped tokens currently require local batch size "
+                f"one: expected 3 model rows, got {model_rows}"
+            )
+        if view_key_valid_mask.shape[0] != 1:
+            raise ValueError(
+                "sparse wrapped tokens currently require one local sample"
+            )
+        wrapped_key_valid = view_key_valid_mask[0, -1]
+        wrapped_query_valid = view_query_valid_mask[0, -1]
+        if not torch.equal(wrapped_key_valid, wrapped_query_valid):
+            raise ValueError(
+                "sparse wrapped tokens require identical valid-only wrapped "
+                "query and key selections"
+            )
+        wrapped_indices = torch.nonzero(
+            wrapped_key_valid,
+            as_tuple=False,
+        ).flatten()
+        dense_length = x_patches.shape[1]
+        self.last_sparse_wrapped_patch_count = int(
+            wrapped_indices.numel()
+        )
+
+        view_patch_inputs = [
+            x_patches[0:1],
+            x_patches[1:2],
+            x_patches[2:3].index_select(1, wrapped_indices),
+        ]
+        view_states = [
+            self.s_embedder(view_input)
+            for view_input in view_patch_inputs
+        ]
+        pos_views = [
+            pos,
+            pos,
+            pos.index_select(0, wrapped_indices),
+        ]
+        view_token_indices = [
+            torch.arange(dense_length, device=x.device),
+            torch.arange(dense_length, device=x.device),
+            wrapped_indices,
+        ]
+        self.last_repa_tokens = None
+        for block_number, block in enumerate(self.patch_blocks, start=1):
+            view_states = block.forward_sparse_views(
+                view_states,
+                condition,
+                pos_views,
+                view_attention_policy=self.view_attention_policy,
+                view_attention_matrix=self.view_attention_matrix,
+                view_token_indices=view_token_indices,
+                wrapped_reference_view=True,
+                reference_attention_mode=(
+                    self.patch_reference_attention_mode
+                ),
+                wrapped_attention_mode=self.patch_wrapped_attention_mode,
+                patch_correspondence_indices=(
+                    patch_correspondence_indices
+                ),
+                patch_correspondence_valid=patch_correspondence_valid,
+                dense_tokens_per_view=dense_length,
+                grid_width=width // self.patch_size,
+                local_neighbourhood=(
+                    self.patch_local_attention_neighbourhood
+                ),
+                local_attention_logit_bias=(
+                    self.patch_local_attention_logit_bias
+                ),
+                render_query_from_wrapped=(
+                    self.patch_render_query_source
+                    in ("wrapped_valid", "wrapped_fixed_valid")
+                ),
+            )
+            if self.repa_encoder_index == block_number:
+                self.last_repa_tokens = (
+                    self._densify_sparse_patch_views(
+                        view_states,
+                        wrapped_indices,
+                        dense_length,
+                    )
+                )
+        view_states = [
+            F.silu(t_emb[index:index + 1] + state)
+            for index, state in enumerate(view_states)
+        ]
+        if not (0 < self.repa_encoder_index <= self.patch_depth):
+            self.last_repa_tokens = self._densify_sparse_patch_views(
+                view_states,
+                wrapped_indices,
+                dense_length,
+            )
+
+        view_outputs = [
+            x.new_zeros(1, self.out_channels, height, width)
+            for _ in range(num_views)
+        ]
+        dense_pit_views = []
+        if self.render_pit_enabled:
+            dense_pit_views.append(0)
+        if self.reference_pit_enabled:
+            dense_pit_views.append(1)
+        if dense_pit_views:
+            dense_view_index = torch.tensor(
+                dense_pit_views,
+                device=x.device,
+                dtype=torch.long,
+            )
+            dense_pixels = self.pixel_embedder(
+                x.index_select(0, dense_view_index),
+                img_height=height,
+                img_width=width,
+                patch_size=self.patch_size,
+            )
+            dense_condition = torch.cat(
+                [view_states[index] for index in dense_pit_views],
+                dim=0,
+            ).reshape(
+                len(dense_pit_views) * dense_length,
+                self.hidden_size,
+            )
+            for block in self.pixel_blocks:
+                dense_pixels = block(
+                    dense_pixels,
+                    dense_condition,
+                    height,
+                    width,
+                    self.patch_size,
+                    None,
+                )
+            decoded_dense = self._decode_pixels(
+                dense_pixels,
+                len(dense_pit_views),
+                dense_length,
+                height,
+                width,
+            )
+            for output_index, view_index in enumerate(dense_pit_views):
+                view_outputs[view_index] = decoded_dense[
+                    output_index:output_index + 1
+                ]
+
+        wrapped_pixels = self.pixel_embedder.forward_selected_patches(
+            x[-1:],
+            wrapped_indices,
+            img_height=height,
+            img_width=width,
+            patch_size=self.patch_size,
+        )
+        wrapped_condition = view_states[-1].reshape(
+            wrapped_indices.numel(),
+            self.hidden_size,
+        )
+        for block in self.pixel_blocks:
+            wrapped_pixels = block(
+                wrapped_pixels,
+                wrapped_condition,
+                height,
+                width,
+                self.patch_size,
+                None,
+                patch_indices=wrapped_indices,
+            )
+        view_outputs[-1] = self._decode_selected_pixel_patches(
+            wrapped_pixels,
+            wrapped_indices,
+            dense_length,
+            height,
+            width,
+        )
+        return torch.cat(view_outputs, dim=0)
+
+    @staticmethod
+    def _sparse_view_slices(view_lengths):
+        slices = []
+        cursor = 0
+        for sample_lengths in view_lengths:
+            sample_slices = []
+            for length in sample_lengths:
+                sample_slices.append(slice(cursor, cursor + int(length)))
+                cursor += int(length)
+            slices.append(tuple(sample_slices))
+        return tuple(slices)
+
+    def _densify_sparse_patch_batch(
+        self,
+        packed_states: torch.Tensor,
+        view_lengths,
+        wrapped_indices,
+        tokens_per_dense_view: int,
+    ) -> torch.Tensor:
+        """Convert packed ``B x [render,ref,wrapped]`` states to ``[B*3,L,C]``."""
+        slices = self._sparse_view_slices(view_lengths)
+        dense_rows = []
+        for sample_index, sample_slices in enumerate(slices):
+            dense_rows.append(
+                packed_states[sample_slices[0]].unsqueeze(0)
+            )
+            dense_rows.append(
+                packed_states[sample_slices[1]].unsqueeze(0)
+            )
+            wrapped = packed_states.new_zeros(
+                1,
+                tokens_per_dense_view,
+                packed_states.shape[-1],
+            ).index_copy(
+                1,
+                wrapped_indices[sample_index],
+                packed_states[sample_slices[2]].unsqueeze(0),
+            )
+            dense_rows.append(wrapped)
+        return torch.cat(dense_rows, dim=0)
+
+    def _decode_selected_pixel_patch_batch(
+        self,
+        pixel_features: torch.Tensor,
+        wrapped_indices,
+        tokens_per_dense_view: int,
+        height: int,
+        width: int,
+    ) -> torch.Tensor:
+        """Decode packed selected patches into one dense image per sample."""
+        predictions = self.final_layer(pixel_features)
+        outputs = []
+        cursor = 0
+        for indices in wrapped_indices:
+            count = indices.numel()
+            sample_predictions = predictions[cursor:cursor + count]
+            cursor += count
+            dense = predictions.new_zeros(
+                tokens_per_dense_view,
+                self.patch_size * self.patch_size,
+                self.out_channels,
+            ).index_copy(0, indices, sample_predictions)
+            outputs.append(
+                self._fold_pixel_predictions(
+                    dense,
+                    1,
+                    tokens_per_dense_view,
+                    height,
+                    width,
+                )
+            )
+        return torch.cat(outputs, dim=0)
+
+    def _forward_sparse_wrapped_packed(
+        self,
+        x: torch.Tensor,
+        t_emb: torch.Tensor,
+        condition: torch.Tensor,
+        x_patches: torch.Tensor,
+        pos: torch.Tensor,
+        view_key_valid_mask: torch.Tensor,
+        view_query_valid_mask: torch.Tensor,
+        patch_correspondence_indices: torch.Tensor,
+        patch_correspondence_valid: torch.Tensor,
+        height: int,
+        width: int,
+    ) -> torch.Tensor:
+        """Batch-aware packed path omitting invalid wrapped patches."""
+        model_rows = x.shape[0]
+        num_views = 3
+        if model_rows % num_views:
+            raise ValueError(
+                f"sparse wrapped model rows {model_rows} are not divisible "
+                f"by {num_views} views"
+            )
+        model_batch = model_rows // num_views
+        expected_mask = (
+            model_batch,
+            num_views,
+            x_patches.shape[1],
+        )
+        if tuple(view_key_valid_mask.shape) != expected_mask:
+            raise ValueError(
+                "sparse wrapped key-validity shape must be "
+                f"{expected_mask}, got {tuple(view_key_valid_mask.shape)}"
+            )
+        if tuple(view_query_valid_mask.shape) != expected_mask:
+            raise ValueError(
+                "sparse wrapped query-validity shape must be "
+                f"{expected_mask}, got {tuple(view_query_valid_mask.shape)}"
+            )
+        if not torch.equal(
+            view_key_valid_mask[:, -1],
+            view_query_valid_mask[:, -1],
+        ):
+            raise ValueError(
+                "sparse wrapped tokens require identical valid-only wrapped "
+                "query and key selections"
+            )
+
+        dense_length = x_patches.shape[1]
+        patches_by_view = x_patches.reshape(
+            model_batch,
+            num_views,
+            dense_length,
+            x_patches.shape[-1],
+        )
+        wrapped_indices = [
+            torch.nonzero(
+                view_key_valid_mask[sample_index, -1],
+                as_tuple=False,
+            ).flatten()
+            for sample_index in range(model_batch)
+        ]
+        wrapped_counts = tuple(
+            int(indices.numel()) for indices in wrapped_indices
+        )
+        self.last_sparse_wrapped_patch_counts = wrapped_counts
+        self.last_sparse_wrapped_patch_count = sum(wrapped_counts)
+        view_lengths = tuple(
+            (dense_length, dense_length, count)
+            for count in wrapped_counts
+        )
+        dense_token_indices = torch.arange(
+            dense_length,
+            device=x.device,
+            dtype=torch.long,
+        )
+        view_token_indices = tuple(
+            (dense_token_indices, dense_token_indices, indices)
+            for indices in wrapped_indices
+        )
+
+        patch_segments = []
+        position_segments = []
+        condition_indices = []
+        for sample_index, indices in enumerate(wrapped_indices):
+            patch_segments.extend(
+                [
+                    patches_by_view[sample_index, 0],
+                    patches_by_view[sample_index, 1],
+                    patches_by_view[sample_index, 2].index_select(0, indices),
+                ]
+            )
+            position_segments.extend(
+                [pos, pos, pos.index_select(0, indices)]
+            )
+            condition_indices.extend(
+                [
+                    torch.full(
+                        (dense_length,),
+                        sample_index * num_views,
+                        dtype=torch.long,
+                        device=x.device,
+                    ),
+                    torch.full(
+                        (dense_length,),
+                        sample_index * num_views + 1,
+                        dtype=torch.long,
+                        device=x.device,
+                    ),
+                    torch.full(
+                        (indices.numel(),),
+                        sample_index * num_views + 2,
+                        dtype=torch.long,
+                        device=x.device,
+                    ),
+                ]
+            )
+        packed_states = self.s_embedder(
+            torch.cat(patch_segments, dim=0)
+        )
+        packed_pos = torch.cat(position_segments, dim=0)
+        token_condition_indices = torch.cat(condition_indices, dim=0)
+
+        self.last_repa_tokens = None
+        for block_number, block in enumerate(self.patch_blocks, start=1):
+            packed_states = block.forward_sparse_packed(
+                packed_states,
+                condition,
+                packed_pos,
+                view_lengths,
+                token_condition_indices,
+                view_attention_policy=self.view_attention_policy,
+                view_attention_matrix=self.view_attention_matrix,
+                attention_backend=(
+                    self.wrapped_reference_sparse_attention_backend
+                ),
+                view_token_indices=view_token_indices,
+                wrapped_reference_view=True,
+                reference_attention_mode=(
+                    self.patch_reference_attention_mode
+                ),
+                wrapped_attention_mode=self.patch_wrapped_attention_mode,
+                patch_correspondence_indices=(
+                    patch_correspondence_indices
+                ),
+                patch_correspondence_valid=patch_correspondence_valid,
+                dense_tokens_per_view=dense_length,
+                grid_width=width // self.patch_size,
+                local_neighbourhood=(
+                    self.patch_local_attention_neighbourhood
+                ),
+                local_attention_logit_bias=(
+                    self.patch_local_attention_logit_bias
+                ),
+                render_query_from_wrapped=(
+                    self.patch_render_query_source
+                    in ("wrapped_valid", "wrapped_fixed_valid")
+                ),
+            )
+            if self.repa_encoder_index == block_number:
+                self.last_repa_tokens = self._densify_sparse_patch_batch(
+                    packed_states,
+                    view_lengths,
+                    wrapped_indices,
+                    dense_length,
+                )
+
+        timestep_by_token = t_emb.squeeze(1).index_select(
+            0, token_condition_indices
+        )
+        packed_states = F.silu(timestep_by_token + packed_states)
+        if not (0 < self.repa_encoder_index <= self.patch_depth):
+            self.last_repa_tokens = self._densify_sparse_patch_batch(
+                packed_states,
+                view_lengths,
+                wrapped_indices,
+                dense_length,
+            )
+        state_slices = self._sparse_view_slices(view_lengths)
+
+        outputs_by_row = [
+            x.new_zeros(1, self.out_channels, height, width)
+            for _ in range(model_rows)
+        ]
+        dense_pit_views = []
+        if self.render_pit_enabled:
+            dense_pit_views.append(0)
+        if self.reference_pit_enabled:
+            dense_pit_views.append(1)
+        if dense_pit_views:
+            dense_rows = [
+                sample_index * num_views + view_index
+                for sample_index in range(model_batch)
+                for view_index in dense_pit_views
+            ]
+            dense_row_index = torch.tensor(
+                dense_rows,
+                device=x.device,
+                dtype=torch.long,
+            )
+            dense_pixels = self.pixel_embedder(
+                x.index_select(0, dense_row_index),
+                img_height=height,
+                img_width=width,
+                patch_size=self.patch_size,
+            )
+            dense_condition = torch.cat(
+                [
+                    packed_states[state_slices[sample_index][view_index]]
+                    for sample_index in range(model_batch)
+                    for view_index in dense_pit_views
+                ],
+                dim=0,
+            )
+            for block in self.pixel_blocks:
+                dense_pixels = block(
+                    dense_pixels,
+                    dense_condition,
+                    height,
+                    width,
+                    self.patch_size,
+                    None,
+                )
+            decoded_dense = self._decode_pixels(
+                dense_pixels,
+                len(dense_rows),
+                dense_length,
+                height,
+                width,
+            )
+            for output_index, model_row in enumerate(dense_rows):
+                outputs_by_row[model_row] = decoded_dense[
+                    output_index:output_index + 1
+                ]
+
+        wrapped_pixels = torch.cat(
+            [
+                self.pixel_embedder.forward_selected_patches(
+                    x[
+                        sample_index * num_views
+                        + num_views
+                        - 1:sample_index * num_views
+                        + num_views
+                    ],
+                    indices,
+                    img_height=height,
+                    img_width=width,
+                    patch_size=self.patch_size,
+                )
+                for sample_index, indices in enumerate(wrapped_indices)
+            ],
+            dim=0,
+        )
+        wrapped_condition = torch.cat(
+            [
+                packed_states[state_slices[sample_index][-1]]
+                for sample_index in range(model_batch)
+            ],
+            dim=0,
+        )
+        packed_patch_indices = torch.cat(wrapped_indices, dim=0)
+        cumulative = [0]
+        for count in wrapped_counts:
+            cumulative.append(cumulative[-1] + count)
+        wrapped_cu_seqlens = torch.tensor(
+            cumulative,
+            device=x.device,
+            dtype=torch.int32,
+        )
+        for block in self.pixel_blocks:
+            wrapped_pixels = block.forward_packed(
+                wrapped_pixels,
+                wrapped_condition,
+                height,
+                width,
+                self.patch_size,
+                packed_patch_indices,
+                wrapped_cu_seqlens,
+                max(wrapped_counts),
+                attention_backend=(
+                    self.wrapped_reference_sparse_attention_backend
+                ),
+            )
+        decoded_wrapped = self._decode_selected_pixel_patch_batch(
+            wrapped_pixels,
+            wrapped_indices,
+            dense_length,
+            height,
+            width,
+        )
+        for sample_index in range(model_batch):
+            outputs_by_row[
+                sample_index * num_views + num_views - 1
+            ] = decoded_wrapped[sample_index:sample_index + 1]
+        return torch.cat(outputs_by_row, dim=0)
+
+    def _forward_sparse_wrapped(
+        self,
+        x: torch.Tensor,
+        t_emb: torch.Tensor,
+        condition: torch.Tensor,
+        x_patches: torch.Tensor,
+        pos: torch.Tensor,
+        view_key_valid_mask: torch.Tensor,
+        view_query_valid_mask: torch.Tensor,
+        patch_correspondence_indices: torch.Tensor,
+        patch_correspondence_valid: torch.Tensor,
+        height: int,
+        width: int,
+    ) -> torch.Tensor:
+        """Dispatch to the exact legacy oracle or the batch-aware packed path."""
+        if (
+            x.shape[0] == 3
+            and self.wrapped_reference_sparse_attention_backend == "sdpa"
+        ):
+            self.last_sparse_wrapped_patch_counts = None
+            return self._forward_sparse_wrapped_single(
+                x,
+                t_emb,
+                condition,
+                x_patches,
+                pos,
+                view_key_valid_mask,
+                view_query_valid_mask,
+                patch_correspondence_indices,
+                patch_correspondence_valid,
+                height,
+                width,
+            )
+        return self._forward_sparse_wrapped_packed(
+            x,
+            t_emb,
+            condition,
+            x_patches,
+            pos,
+            view_key_valid_mask,
+            view_query_valid_mask,
+            patch_correspondence_indices,
+            patch_correspondence_valid,
+            height,
+            width,
+        )
+
     def forward(
         self,
         x,
@@ -1701,6 +4768,7 @@ class PixDiT_T2I(nn.Module):
         prope_w2cs=None,
         prope_intrinsics=None,
         wrapped_reference_validity=None,
+        wrapped_reference_confidence=None,
         depth=None,
         ref_output_target=False,
     ):
@@ -1716,6 +4784,12 @@ class PixDiT_T2I(nn.Module):
         B, _, H, W = x.shape          # B here is B*V: one row per (sample, view)
         self.last_ref_output = None
         self.last_patch_grid_fusion = None
+        self.last_wrapped_reference_transplant = None
+        self.last_sparse_wrapped_patch_count = None
+        self.last_sparse_wrapped_patch_counts = None
+        self.last_patch_skips = (
+            {} if self.patch_skip_router is not None else None
+        )
         if self.patch_grid_fusion_enabled and num_views < 2:
             raise ValueError(
                 "patch-grid fusion is enabled but num_views has no reference row"
@@ -1730,6 +4804,14 @@ class PixDiT_T2I(nn.Module):
                 "wrapped-reference view requires exactly three model rows "
                 "(render, rank-0 reference, wrapped reference)"
             )
+        if not self.reference_pit_enabled and num_views <= 1:
+            raise ValueError(
+                "disabling reference PiT requires at least one reference view"
+            )
+        if not self.reference_pit_enabled and ref_output_target:
+            raise ValueError(
+                "reference-output decoding requires reference PiT"
+            )
         isolate_refs = (
             self.ref_output_enabled
             or (
@@ -1740,15 +4822,54 @@ class PixDiT_T2I(nn.Module):
         Hs = H // self.patch_size
         Ws = W // self.patch_size
         L = Hs * Ws
-        view_valid_mask = None
+        (
+            local_patch_correspondence_indices,
+            local_patch_correspondence_valid,
+        ) = self._prepare_local_attention_correspondence(
+            patch_correspondence_indices,
+            patch_correspondence_valid,
+            B,
+            num_views,
+            L,
+            x.device,
+        )
+        view_key_valid_mask = None
+        view_query_valid_mask = None
+        geometric_view_valid_mask = None
+        wrapped_flow_pixel_mask = None
+        wrapped_reference_transplant_mask = None
         if self.wrapped_reference_view_enabled:
-            view_valid_mask = self._prepare_view_valid_mask(
+            (
+                view_key_valid_mask,
+                view_query_valid_mask,
+                geometric_view_valid_mask,
+            ) = self._prepare_view_attention_masks(
                 wrapped_reference_validity,
                 B,
                 num_views,
                 H,
                 W,
                 x.device,
+            )
+            wrapped_flow_pixel_mask = self._prepare_wrapped_flow_pixel_mask(
+                wrapped_reference_validity,
+                B,
+                num_views,
+                H,
+                W,
+                x.device,
+            )
+        if self.wrapped_reference_transplant_enabled:
+            wrapped_reference_transplant_mask = (
+                self._prepare_wrapped_reference_transplant_mask(
+                    wrapped_reference_validity,
+                    wrapped_reference_confidence,
+                    B,
+                    num_views,
+                    H,
+                    W,
+                    x.device,
+                )
             )
         if self.patch_prope_attention_enabled:
             prope_w2cs, prope_intrinsics = self._prepare_prope_cameras(
@@ -1784,6 +4905,41 @@ class PixDiT_T2I(nn.Module):
             y_emb = y_emb + self.y_pos_embedding[:, :Ltxt, :].to(y_emb.dtype)
 
         condition = torch.nn.functional.silu(t_emb)
+
+        if self.wrapped_reference_sparse_tokens:
+            if s is not None:
+                raise ValueError(
+                    "sparse wrapped tokens require internally computed "
+                    "patch tokens (s=None)"
+                )
+            if text_on:
+                raise ValueError(
+                    "sparse wrapped tokens currently require image-only "
+                    "attention"
+                )
+            if depth is not None or patch_geometry is not None:
+                raise ValueError(
+                    "sparse wrapped tokens do not yet support depth or patch "
+                    "geometry inputs"
+                )
+            if ref_output_target:
+                raise ValueError(
+                    "sparse wrapped tokens do not support reference-output "
+                    "decoding"
+                )
+            return self._forward_sparse_wrapped(
+                x,
+                t_emb,
+                condition,
+                x_patches,
+                pos,
+                view_key_valid_mask,
+                view_query_valid_mask,
+                local_patch_correspondence_indices,
+                local_patch_correspondence_valid,
+                H,
+                W,
+            )
 
         if s is None:
             s0 = self.s_embedder(x_patches)
@@ -1866,7 +5022,21 @@ class PixDiT_T2I(nn.Module):
                     ).view(mask_batch, 1, 1, Ltxt + image_tokens)
             self.last_repa_tokens = None
             s = s0
+            saved_patch_skips = {}
             for i in range(self.patch_depth):
+                block_number = i + 1
+                if (
+                    self.patch_skip_router is not None
+                    and self.patch_skip_router.has_destination(block_number)
+                ):
+                    s, skip_result = self.patch_skip_router.fuse_before(
+                        block_number,
+                        s,
+                        saved_patch_skips,
+                    )
+                    if skip_result is not None:
+                        skip_key, skip_diagnostics = skip_result
+                        self.last_patch_skips[skip_key] = skip_diagnostics
                 s, y_emb = self.patch_blocks[i](
                     s,
                     y_emb,
@@ -1878,17 +5048,49 @@ class PixDiT_T2I(nn.Module):
                     joint_views=not self.patch_correspondence_enabled,
                     isolate_refs=isolate_refs,
                     view_attention_policy=self.view_attention_policy,
-                    view_valid_mask=view_valid_mask,
+                    view_attention_matrix=self.view_attention_matrix,
+                    view_key_valid_mask=view_key_valid_mask,
+                    view_query_valid_mask=view_query_valid_mask,
+                    wrapped_reference_view=(
+                        self.wrapped_reference_view_enabled
+                    ),
+                    reference_attention_mode=(
+                        self.patch_reference_attention_mode
+                    ),
+                    wrapped_attention_mode=(
+                        self.patch_wrapped_attention_mode
+                    ),
+                    patch_correspondence_indices=(
+                        local_patch_correspondence_indices
+                    ),
+                    patch_correspondence_valid=(
+                        local_patch_correspondence_valid
+                    ),
+                    local_neighbourhood=(
+                        self.patch_local_attention_neighbourhood
+                    ),
+                    local_attention_logit_bias=(
+                        self.patch_local_attention_logit_bias
+                    ),
+                    render_query_from_wrapped=(
+                        self.patch_render_query_source
+                        in ("wrapped_valid", "wrapped_fixed_valid")
+                    ),
+                    wrapped_render_query_valid_mask=(
+                        geometric_view_valid_mask[:, -1]
+                        if geometric_view_valid_mask is not None
+                        else None
+                    ),
                     prope_w2cs=prope_w2cs,
                     prope_intrinsics=prope_intrinsics,
                     grid_height=Hs,
                     grid_width=Ws,
                 )
-                if 0 < self.repa_encoder_index == (i + 1):
+                if 0 < self.repa_encoder_index == block_number:
                     self.last_repa_tokens = s
                 if (
                     self.patch_grid_fusion is not None
-                    and self.patch_grid_fusion_block == (i + 1)
+                    and self.patch_grid_fusion_block == block_number
                 ):
                     supplied = (
                         patch_correspondence_indices is not None,
@@ -1912,10 +5114,31 @@ class PixDiT_T2I(nn.Module):
                     self.last_patch_grid_fusion = (
                         self.patch_grid_fusion.last_diagnostics
                     )
+                if (
+                    wrapped_reference_transplant_mask is not None
+                    and self.wrapped_reference_transplant_block == block_number
+                ):
+                    s = self._transplant_wrapped_reference_tokens(
+                        s,
+                        wrapped_reference_transplant_mask,
+                        B,
+                        num_views,
+                        L,
+                    )
+                if self.patch_skip_router is not None:
+                    self.patch_skip_router.save_after(
+                        block_number,
+                        s,
+                        saved_patch_skips,
+                    )
             s = torch.nn.functional.silu(t_emb + s)
-        elif self.patch_grid_fusion is not None:
+        elif (
+            self.patch_grid_fusion is not None
+            or self.patch_skip_router is not None
+        ):
             raise ValueError(
-                "patch-grid fusion requires internally computed patch tokens (s=None)"
+                "patch-grid fusion and patch skips require internally "
+                "computed patch tokens (s=None)"
             )
         if not (0 < self.repa_encoder_index <= self.patch_depth):
             self.last_repa_tokens = s
@@ -1929,14 +5152,41 @@ class PixDiT_T2I(nn.Module):
                 s = torch.cat([s, s.new_zeros(B, pad_len, s.shape[2])], dim=1)
             length = L
 
-        s_cond = s.view(B * L, self.hidden_size)
-        x_pixels = self.pixel_embedder(x, img_height=H, img_width=W, patch_size=self.patch_size)
+        pixel_row_mask = torch.ones(B, dtype=torch.bool, device=x.device)
+        view_indices = torch.arange(B, device=x.device) % num_views
+        if not self.render_pit_enabled:
+            pixel_row_mask &= view_indices != 0
+        if not self.reference_pit_enabled:
+            keep_non_reference = view_indices == 0
+            if self.wrapped_reference_view_enabled:
+                keep_non_reference |= view_indices == num_views - 1
+            pixel_row_mask &= keep_non_reference
+        pixel_rows = int(pixel_row_mask.sum().item())
+        pixel_x = x[pixel_row_mask]
+        s_cond = s.view(B, L, self.hidden_size)[pixel_row_mask].reshape(
+            pixel_rows * L,
+            self.hidden_size,
+        )
+        x_pixels = self.pixel_embedder(
+            pixel_x,
+            img_height=H,
+            img_width=W,
+            patch_size=self.patch_size,
+        )
         if depth is not None:
-            x_pixels = x_pixels + self._embed_pixel_depth(depth, H, W)
+            x_pixels = x_pixels + self._embed_pixel_depth(
+                depth[pixel_row_mask],
+                H,
+                W,
+            )
         # The text padding mask only concerns the patch blocks' text keys; pixel attention is
         # image-only. The legacy path forwards it anyway (unchanged); the isolation path, which
         # builds a correct text-key mask, must not hand a [B,1,1,Ltxt+V*L] key mask to it.
-        pixel_mask = None if isolate_refs else mask
+        pixel_mask = (
+            None
+            if isolate_refs or not self.reference_pit_enabled
+            else mask
+        )
         for blk in self.pixel_blocks:
             x_pixels = blk(x_pixels, s_cond, H, W, self.patch_size, pixel_mask)
 
@@ -1956,11 +5206,46 @@ class PixDiT_T2I(nn.Module):
                 patch_correspondence_valid,
                 patch_correspondence_support,
             )
-        return self._decode_pixels(pixel_features, B, L, H, W)
+        decoded = self._decode_pixels(
+            pixel_features,
+            pixel_rows,
+            L,
+            H,
+            W,
+        )
+        if pixel_rows == B:
+            output = decoded
+        else:
+            output = decoded.new_zeros((B, self.out_channels, H, W))
+            output[pixel_row_mask] = decoded
+        if wrapped_flow_pixel_mask is not None:
+            flow_scale = output.new_ones(
+                B // num_views,
+                num_views,
+                1,
+                H,
+                W,
+            )
+            flow_scale[:, -1] = wrapped_flow_pixel_mask.to(output.dtype)
+            output = (
+                output.view(
+                    B // num_views,
+                    num_views,
+                    self.out_channels,
+                    H,
+                    W,
+                )
+                * flow_scale
+            ).reshape_as(output)
+        return output
 
     def _decode_pixels(self, x_pixels, rows, L, H, W):
         """Shared image head: ``[rows*L, P2, D]`` pixel features -> ``[rows, C, H, W]``."""
         x_pixels = self.final_layer(x_pixels)
+        return self._fold_pixel_predictions(x_pixels, rows, L, H, W)
+
+    def _fold_pixel_predictions(self, x_pixels, rows, L, H, W):
+        """Fold already-projected per-patch pixels into image rows."""
         C_out = self.out_channels
         P2 = self.patch_size * self.patch_size
         x_pixels = x_pixels.view(rows, L, P2, C_out).permute(0, 3, 2, 1).contiguous()

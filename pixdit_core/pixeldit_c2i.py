@@ -110,6 +110,82 @@ class PixelTokenEmbedder(nn.Module):
         x = x.view(B * Hs * Ws, P2, self.hidden_size_output)
         return x
 
+    def forward_selected_patches(
+        self,
+        inputs: torch.Tensor,
+        patch_indices: torch.Tensor,
+        img_height: int,
+        img_width: int,
+        patch_size: int,
+    ) -> torch.Tensor:
+        """Embed only selected patches from one image.
+
+        ``patch_indices`` addresses the original dense row-major patch grid.
+        Positional embeddings are gathered from that full grid, so compacting
+        the token sequence never renumbers its spatial coordinates.
+        """
+        if inputs.dim() != 4 or inputs.shape[0] != 1:
+            raise ValueError(
+                "selected-patch pixel embedding expects one image "
+                "[1,C,H,W]"
+            )
+        _, _, H, W = inputs.shape
+        if (H, W) != (img_height, img_width):
+            raise ValueError(
+                f"input spatial shape {(H, W)} != "
+                f"{(img_height, img_width)}"
+            )
+        if H % patch_size or W % patch_size:
+            raise ValueError("image dimensions must be divisible by patch_size")
+        Hs, Ws = H // patch_size, W // patch_size
+        L = Hs * Ws
+        indices = patch_indices.to(device=inputs.device, dtype=torch.long)
+        if indices.dim() != 1:
+            raise ValueError("patch_indices must be one-dimensional")
+        if indices.numel() and (
+            int(indices.min()) < 0 or int(indices.max()) >= L
+        ):
+            raise ValueError(
+                f"patch index outside dense grid [0,{L})"
+            )
+        P2 = patch_size * patch_size
+        patches = inputs.permute(0, 2, 3, 1).contiguous().view(
+            1,
+            Hs,
+            patch_size,
+            Ws,
+            patch_size,
+            self.in_channels,
+        )
+        patches = patches.permute(0, 1, 3, 2, 4, 5).reshape(
+            L,
+            P2,
+            self.in_channels,
+        )
+        selected = patches.index_select(0, indices)
+        selected = self.proj(selected)
+        if self.use_pixel_abs_pos:
+            pos_full = self._fetch_pixel_pos_image(
+                H,
+                W,
+                inputs.device,
+                inputs.dtype,
+            ).view(
+                1,
+                Hs,
+                patch_size,
+                Ws,
+                patch_size,
+                self.hidden_size_output,
+            )
+            pos_full = pos_full.permute(0, 1, 3, 2, 4, 5).reshape(
+                L,
+                P2,
+                self.hidden_size_output,
+            )
+            selected = selected + pos_full.index_select(0, indices)
+        return selected
+
 
 class PiTBlock(nn.Module):
     def __init__(
@@ -123,6 +199,7 @@ class PiTBlock(nn.Module):
         attn_num_heads: Optional[int] = None,
         rope_fn=None,
         adaln_post_modulation: bool = False,
+        attention_mode: str = "full",
     ):
         super().__init__()
         self.pixel_dim = int(pixel_hidden_size)
@@ -141,10 +218,32 @@ class PiTBlock(nn.Module):
         self.norm2 = RMSNorm(self.pixel_dim, eps=1e-6)
         self.mlp = MLP(self.pixel_dim, mlp_ratio=mlp_ratio, drop=0.0)
         self.adaln_post_modulation = bool(adaln_post_modulation)
+        self.attention_mode = str(attention_mode).lower()
+        if self.attention_mode not in ("full", "mlp_only"):
+            raise ValueError(
+                "PiTBlock attention_mode must be full|mlp_only, got "
+                f"{attention_mode!r}"
+            )
         n_mod = 4 if self.adaln_post_modulation else 6
         self.adaLN_modulation = nn.Sequential(nn.Linear(self.context_dim, n_mod * self.pixel_dim * p2, bias=True))
         self._pos_cache = dict()
         self._rope_fn = rope_fn if rope_fn is not None else precompute_freqs_cis_2d
+
+    def _disabled_attention_parameter_anchor(self, x: torch.Tensor):
+        """Keep intentionally disabled attention parameters visible to DDP."""
+        anchor = x.new_zeros(())
+        for module in (
+            self.norm1,
+            self.compress_to_attn,
+            self.attn,
+            self.expand_from_attn,
+        ):
+            for parameter in module.parameters():
+                if parameter.requires_grad and parameter.numel():
+                    anchor = anchor + (
+                        parameter.reshape(-1)[0].to(dtype=x.dtype) * 0.0
+                    )
+        return anchor
 
     def _fetch_pos(self, height: int, width: int, device):
         key = (height, width)
@@ -154,36 +253,230 @@ class PiTBlock(nn.Module):
         self._pos_cache[key] = pos
         return pos
 
-    def forward(self, x: torch.Tensor, s_cond: torch.Tensor, image_height: int, image_width: int, patch_size: int, mask=None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        s_cond: torch.Tensor,
+        image_height: int,
+        image_width: int,
+        patch_size: int,
+        mask=None,
+        patch_indices: torch.Tensor = None,
+    ) -> torch.Tensor:
         BL, P2, C = x.shape
         if C != self.pixel_dim:
             raise ValueError(f"PiTBlock expected pixel_dim={self.pixel_dim}, got {C}")
         assert (image_height % patch_size == 0) and (image_width % patch_size == 0)
         Hs, Ws = image_height // patch_size, image_width // patch_size
         L = Hs * Ws
-        B = BL // L
+        if patch_indices is None:
+            if BL % L:
+                raise ValueError(
+                    f"dense PiT rows {BL} are not divisible by grid length {L}"
+                )
+            B = BL // L
+            sequence_length = L
+            pos_comp = self._fetch_pos(Hs, Ws, x.device)
+        else:
+            if mask is not None:
+                raise ValueError(
+                    "selected-patch PiT does not accept a dense attention mask"
+                )
+            patch_indices = patch_indices.to(
+                device=x.device,
+                dtype=torch.long,
+            )
+            if patch_indices.dim() != 1 or patch_indices.numel() != BL:
+                raise ValueError(
+                    "selected-patch PiT requires one patch index per patch "
+                    f"row, got {tuple(patch_indices.shape)} for {BL} rows"
+                )
+            if patch_indices.numel() and (
+                int(patch_indices.min()) < 0
+                or int(patch_indices.max()) >= L
+            ):
+                raise ValueError(
+                    f"patch index outside dense grid [0,{L})"
+                )
+            B = 1
+            sequence_length = BL
+            pos_comp = self._fetch_pos(
+                Hs,
+                Ws,
+                x.device,
+            ).index_select(0, patch_indices)
+        if BL == 0:
+            # Keep every PiT parameter in the autograd graph even when this
+            # rank has no selected wrapped patches. This matters for DDP
+            # gradient accumulation: earlier no_sync microsteps may have
+            # accumulated rank-local PiT gradients, and the synchronization
+            # microstep may have zero selected patches. Explicit zero-valued
+            # dependencies make DDP all-reduce those accumulated gradients.
+            parameter_anchor = x.new_zeros(())
+            for parameter in self.parameters():
+                if parameter.requires_grad and parameter.numel():
+                    parameter_anchor = parameter_anchor + (
+                        parameter.reshape(-1)[0].to(dtype=x.dtype) * 0.0
+                    )
+            return x + parameter_anchor
         n_mod = 4 if self.adaln_post_modulation else 6
         cond_params = self.adaLN_modulation(s_cond).view(BL, P2, n_mod * self.pixel_dim)
         if self.adaln_post_modulation:
             scale1, shift1, scale2, shift2 = torch.chunk(cond_params, 4, dim=-1)
-            x_norm = self.norm1(x)
         else:
             shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = torch.chunk(cond_params, 6, dim=-1)
-            x_norm = apply_adaln(self.norm1(x), shift_msa, scale_msa)
-        x_flat = x_norm.view(BL, P2 * self.pixel_dim)
-        x_comp = self.compress_to_attn(x_flat).view(B, L, self.attn_dim)
-        pos_comp = self._fetch_pos(Hs, Ws, x.device)
-        attn_out = self.attn(x_comp, pos_comp, mask)
-        attn_flat = self.expand_from_attn(attn_out.view(B * L, self.attn_dim))
-        attn_exp = attn_flat.view(BL, P2, self.pixel_dim)
+        if self.attention_mode == "full":
+            if self.adaln_post_modulation:
+                x_norm = self.norm1(x)
+            else:
+                x_norm = apply_adaln(
+                    self.norm1(x),
+                    shift_msa,
+                    scale_msa,
+                )
+            x_flat = x_norm.view(BL, P2 * self.pixel_dim)
+            x_comp = self.compress_to_attn(x_flat).view(
+                B,
+                sequence_length,
+                self.attn_dim,
+            )
+            attn_out = self.attn(x_comp, pos_comp, mask)
+            attn_flat = self.expand_from_attn(
+                attn_out.view(B * sequence_length, self.attn_dim)
+            )
+            attn_exp = attn_flat.view(BL, P2, self.pixel_dim)
+            if self.adaln_post_modulation:
+                x = x + attn_exp * (1 + scale1) + shift1
+            else:
+                x = x + gate_msa * attn_exp
+        else:
+            x = x + self._disabled_attention_parameter_anchor(x)
         if self.adaln_post_modulation:
-            x = x + attn_exp * (1 + scale1) + shift1
             mlp_out = self.mlp(self.norm2(x))
             x = x + mlp_out * (1 + scale2) + shift2
         else:
-            x = x + gate_msa * attn_exp
             mlp_out = self.mlp(apply_adaln(self.norm2(x), shift_mlp, scale_mlp))
             x = x + gate_mlp * mlp_out
+        return x
+
+    def forward_packed(
+        self,
+        x: torch.Tensor,
+        s_cond: torch.Tensor,
+        image_height: int,
+        image_width: int,
+        patch_size: int,
+        patch_indices: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        *,
+        attention_backend: str,
+    ) -> torch.Tensor:
+        """PiT over packed selected patches without cross-sample attention."""
+        total_patches, pixels_per_patch, channels = x.shape
+        if channels != self.pixel_dim:
+            raise ValueError(
+                f"PiTBlock expected pixel_dim={self.pixel_dim}, got {channels}"
+            )
+        if pixels_per_patch != patch_size * patch_size:
+            raise ValueError(
+                f"PiTBlock expected {patch_size ** 2} pixels per patch, got "
+                f"{pixels_per_patch}"
+            )
+        if image_height % patch_size or image_width % patch_size:
+            raise ValueError("image dimensions must be divisible by patch_size")
+        grid_height = image_height // patch_size
+        grid_width = image_width // patch_size
+        dense_length = grid_height * grid_width
+        patch_indices = patch_indices.to(device=x.device, dtype=torch.long)
+        if (
+            patch_indices.dim() != 1
+            or patch_indices.numel() != total_patches
+        ):
+            raise ValueError(
+                "packed selected-patch PiT requires one original-grid index "
+                f"per patch, got {tuple(patch_indices.shape)} for "
+                f"{total_patches} patches"
+            )
+        if not patch_indices.is_cuda and patch_indices.numel() and (
+            int(patch_indices.min()) < 0
+            or int(patch_indices.max()) >= dense_length
+        ):
+            raise ValueError(
+                f"patch index outside dense grid [0,{dense_length})"
+            )
+        if (
+            not cu_seqlens.is_cuda
+            and int(cu_seqlens[-1]) != total_patches
+        ):
+            raise ValueError(
+                "packed PiT cumulative lengths do not match patch count"
+            )
+        if total_patches == 0:
+            parameter_anchor = x.new_zeros(())
+            for parameter in self.parameters():
+                if parameter.requires_grad and parameter.numel():
+                    parameter_anchor = parameter_anchor + (
+                        parameter.reshape(-1)[0].to(dtype=x.dtype) * 0.0
+                    )
+            return x + parameter_anchor
+
+        n_mod = 4 if self.adaln_post_modulation else 6
+        cond_params = self.adaLN_modulation(s_cond).view(
+            total_patches,
+            pixels_per_patch,
+            n_mod * self.pixel_dim,
+        )
+        if self.adaln_post_modulation:
+            scale1, shift1, scale2, shift2 = torch.chunk(
+                cond_params, 4, dim=-1
+            )
+        else:
+            (
+                shift_msa,
+                scale_msa,
+                gate_msa,
+                shift_mlp,
+                scale_mlp,
+                gate_mlp,
+            ) = torch.chunk(cond_params, 6, dim=-1)
+        if self.attention_mode == "full":
+            if self.adaln_post_modulation:
+                x_norm = self.norm1(x)
+            else:
+                x_norm = apply_adaln(
+                    self.norm1(x),
+                    shift_msa,
+                    scale_msa,
+                )
+            compressed = self.compress_to_attn(
+                x_norm.reshape(total_patches, -1)
+            )
+            pos = self._fetch_pos(
+                grid_height,
+                grid_width,
+                x.device,
+            ).index_select(0, patch_indices)
+            attention = self.attn.forward_packed(
+                compressed,
+                pos,
+                cu_seqlens,
+                int(max_seqlen),
+                backend=attention_backend,
+            )
+            attention = self.expand_from_attn(attention).view_as(x)
+            if self.adaln_post_modulation:
+                x = x + attention * (1 + scale1) + shift1
+            else:
+                x = x + gate_msa * attention
+        else:
+            x = x + self._disabled_attention_parameter_anchor(x)
+        if self.adaln_post_modulation:
+            x = x + self.mlp(self.norm2(x)) * (1 + scale2) + shift2
+        else:
+            x = x + gate_mlp * self.mlp(
+                apply_adaln(self.norm2(x), shift_mlp, scale_mlp)
+            )
         return x
 
 

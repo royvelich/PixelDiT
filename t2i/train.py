@@ -116,6 +116,75 @@ def _restore_active() -> bool:
         return False
 
 
+def _refresh_fsdp_validation_replica(fsdp_model, validation_model, device):
+    """Refresh one ordinary full validation model on every FSDP rank.
+
+    Once refreshed, validation is normal data parallelism: each GPU samples
+    different records independently and the shared validator gathers only
+    scalar/path summaries. This avoids both rank-0 serial validation and the
+    requirement that every DPM-Solver call traverse identical FSDP
+    collectives.
+    """
+    from torch.distributed.fsdp import (
+        FullStateDictConfig,
+        FullyShardedDataParallel as FSDP,
+        StateDictType,
+    )
+
+    validation_model.to(device)
+    full_state_config = FullStateDictConfig(
+        offload_to_cpu=True,
+        rank0_only=False,
+    )
+    with FSDP.state_dict_type(
+        fsdp_model,
+        StateDictType.FULL_STATE_DICT,
+        full_state_config,
+    ):
+        full_state_dict = fsdp_model.state_dict()
+    try:
+        validation_model.load_state_dict(full_state_dict, strict=True)
+    finally:
+        del full_state_dict
+        gc.collect()
+    return validation_model
+
+
+def _select_ddp_validation_model(model, model_ema, ema_update_enabled):
+    """Return the live prepared model that DDP validation should sample.
+
+    ``model_instance`` is a construction-time deepcopy when EMA is enabled, so
+    it does not track subsequent EMA updates. Both ``model`` and ``model_ema``
+    have already gone through ``accelerator.prepare`` and are kept current on
+    every rank.
+    """
+    if ema_update_enabled and model_ema is not None:
+        return model_ema
+    return model
+
+
+def _assert_validation_replica_compatible(model, validation_model):
+    """Fail before FSDP wrapping if the full validation replica is stale.
+
+    Restoration can inject LoRA modules while the optimizer is being built.
+    Constructing the replica before that hook leaves it without PEFT-renamed
+    base parameters and adapter tensors, which would make the first strict
+    full-state refresh fail only after training has already started.
+    """
+    model_keys = set(model.state_dict())
+    validation_keys = set(validation_model.state_dict())
+    missing = sorted(model_keys - validation_keys)
+    unexpected = sorted(validation_keys - model_keys)
+    if missing or unexpected:
+        preview = lambda keys: ", ".join(keys[:8]) + (
+            f", ... (+{len(keys) - 8})" if len(keys) > 8 else ""
+        )
+        raise RuntimeError(
+            "FSDP validation replica does not match the adapted training model; "
+            f"missing=[{preview(missing)}] unexpected=[{preview(unexpected)}]"
+        )
+
+
 def _should_visualize(config, global_step: int, local_step: int, restoration_active: bool) -> bool:
     """Keep upstream epoch-start sampling, except when restoration owns validation scheduling."""
     return bool(config.train.visualize) and (
@@ -704,25 +773,44 @@ def train(
                     and bool(config.train.visualize)
                 )
             ):
-                if config.train.use_fsdp:
+                _parallel_fsdp_restore_val = bool(
+                    config.train.use_fsdp and _restoration_active
+                )
+                if _parallel_fsdp_restore_val:
+                    validation_model = _refresh_fsdp_validation_replica(
+                        model,
+                        model_instance,
+                        accelerator.device,
+                    )
+                elif config.train.use_fsdp:
                     merged_state_dict = accelerator.get_state_dict(model)
+                    validation_model = model_instance
+                else:
+                    validation_model = _select_ddp_validation_model(
+                        model,
+                        model_ema,
+                        bool(config.train.ema_update),
+                    )
 
                 accelerator.wait_for_everyone()
-                # [restore edit] Run validation on ALL ranks when not using FSDP, so the
-                # restoration hook can shard the validation pairs across GPUs (each rank takes
-                # records[rank::world_size], then gathers to rank 0). Upstream gated this on
-                # is_main_process, which deadlocks any collective inside log_validation.
-                # FSDP keeps the original main-process-only path: only the main process holds
-                # the merged weights, so non-main ranks must not sample.
-                _restore_run_val = (not config.train.use_fsdp) or accelerator.is_main_process
+                # Restoration validation is data-parallel under both DDP and
+                # FSDP. FSDP refreshes one full validation replica per rank
+                # above, so the exact same validator shards records and gathers
+                # summaries without a second metrics or panel implementation.
+                # Non-restoration FSDP keeps upstream's rank-0-only path.
+                _restore_run_val = (
+                    _parallel_fsdp_restore_val
+                    or (not config.train.use_fsdp)
+                    or accelerator.is_main_process
+                )
                 if _restore_run_val:
-                    if config.train.use_fsdp:
+                    if config.train.use_fsdp and not _parallel_fsdp_restore_val:
                         model_instance.load_state_dict(merged_state_dict)
                     if validation_noise is not None:
                         log_validation(
                             accelerator=accelerator,
                             config=config,
-                            model=model_instance,
+                            model=validation_model,
                             logger=logger,
                             step=global_step,
                             device=accelerator.device,
@@ -732,11 +820,12 @@ def train(
                         log_validation(
                             accelerator=accelerator,
                             config=config,
-                            model=model_instance,
+                            model=validation_model,
                             logger=logger,
                             step=global_step,
                             device=accelerator.device,
                         )
+                accelerator.wait_for_everyone()
 
             if reached_max_train_steps:
                 accelerator.wait_for_everyone()
@@ -849,7 +938,9 @@ def main(cfg: PixDiTConfig) -> None:
 
     ddp_kwargs = DistributedDataParallelKwargs(find_unused_parameters=True)
 
-    # Initialize accelerator and tensorboard logging
+    # Initialize Accelerate tracking. Validation and training both dispatch
+    # through accelerator.trackers, so selecting W&B here gives it the exact
+    # same scalar keys and images as the other supported backends.
     accelerator = Accelerator(
         mixed_precision=config.model.mixed_precision,
         gradient_accumulation_steps=config.train.gradient_accumulation_steps,
@@ -875,10 +966,6 @@ def main(cfg: PixDiTConfig) -> None:
 
     if accelerator.is_main_process:
         pyrallis.dump(config, open(osp.join(config.work_dir, "config.yaml"), "w"), sort_keys=False, indent=4)
-        if args.report_to == "wandb":
-            import wandb
-
-            wandb.init(project="pixeldit", name=args.name, resume="allow", id=args.name)
 
     logger.info(f"Config: \n{config}")
     logger.info(f"World_size: {get_world_size()}, seed: {config.train.seed}")
@@ -1095,12 +1182,12 @@ def main(cfg: PixDiTConfig) -> None:
         )
     )
 
-    if config.train.use_fsdp:
-        model_instance = deepcopy(model)
-    elif model_ema is not None:
-        model_instance = deepcopy(model_ema)
-    else:
-        model_instance = model
+    # FSDP's full validation replica must be created only after build_optimizer
+    # has run, because the restoration LoRA seam injects adapters in that hook.
+    # DDP validates the live prepared model/EMA directly and needs no duplicate.
+    model_instance = None if config.train.use_fsdp else (
+        model_ema if model_ema is not None else model
+    )
 
     # 4-1. load model
     if args.load_from is not None:
@@ -1236,15 +1323,35 @@ def main(cfg: PixDiTConfig) -> None:
         f"text encoder: {config.text_encoder.text_encoder_name}, captions: {config.data.caption_proportion}, precision: {config.model.mixed_precision}"
     )
 
-    timestamp = time.strftime("%Y-%m-%d_%H:%M:%S", time.localtime())
-
     if accelerator.is_main_process:
         tracker_config = dict(vars(config))
+        init_kwargs = {}
+        tracker_names = (
+            set(args.report_to)
+            if isinstance(args.report_to, (list, tuple))
+            else {str(args.report_to)}
+        )
+        if "wandb" in tracker_names or "all" in tracker_names:
+            wandb_kwargs = {
+                "name": os.environ.get("WANDB_NAME") or args.name,
+                "dir": config.work_dir,
+            }
+            wandb_entity = os.environ.get("WANDB_ENTITY")
+            if wandb_entity:
+                wandb_kwargs["entity"] = wandb_entity
+            init_kwargs["wandb"] = wandb_kwargs
         try:
-            accelerator.init_trackers(args.tracker_project_name, tracker_config)
+            accelerator.init_trackers(
+                args.tracker_project_name,
+                tracker_config,
+                init_kwargs=init_kwargs,
+            )
         except Exception as e:
-            logger.warning(f"accelerator.init_trackers failed for project '{args.tracker_project_name}', falling back to TensorBoard only: {e}")
-            accelerator.init_trackers(f"tb_{timestamp}")
+            logger.error(
+                f"accelerator.init_trackers failed for project "
+                f"'{args.tracker_project_name}': {e}"
+            )
+            raise
 
     start_epoch = 0
     start_step = 0
@@ -1305,6 +1412,18 @@ def main(cfg: PixDiTConfig) -> None:
         except:
             pass
     # load checkpoint hooks removed
+
+    if config.train.use_fsdp:
+        # build_optimizer has now applied every in-place model adaptation
+        # (including LoRA), and resume loading has populated those exact keys.
+        # Clone at this point so strict full-state refreshes cannot discover a
+        # structural mismatch only at the first validation.
+        model_instance = deepcopy(model)
+        _assert_validation_replica_compatible(model, model_instance)
+        logger.info(
+            "Created post-adaptation full FSDP validation replica "
+            f"({len(model.state_dict())} state-dict entries)"
+        )
 
     # 8. Prepare everything
     # There is no specific order to remember, you just need to unpack the

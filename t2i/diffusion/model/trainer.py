@@ -67,9 +67,12 @@ class PixDiTTrainer(nn.Module):
         pit_adaln_post_modulation = bool(extra.get("pit_adaln_post_modulation", False))
         patch_geometry_kwargs = {}
         patch_correspondence_kwargs = {}
+        patch_local_attention_kwargs = {}
         patch_grid_fusion_kwargs = {}
         patch_prope_kwargs = {}
         wrapped_reference_kwargs = {}
+        reference_pit_kwargs = {}
+        patch_skip_kwargs = {}
         ref_output_kwargs = {}
         depth_channel_kwargs = {}
         try:
@@ -99,6 +102,24 @@ class PixDiTTrainer(nn.Module):
                 ),
                 "patch_correspondence_include_render": (
                     restore_cfg.patch_correspondence_include_render
+                ),
+            }
+        if (
+            restore_cfg is not None
+            and restore_cfg.local_patch_attention_enabled()
+        ):
+            patch_local_attention_kwargs = {
+                "patch_reference_attention_mode": (
+                    restore_cfg.patch_reference_attention_mode
+                ),
+                "patch_wrapped_attention_mode": (
+                    restore_cfg.patch_wrapped_attention_mode
+                ),
+                "patch_local_attention_neighbourhood": (
+                    restore_cfg.patch_correspondence_neighborhood
+                ),
+                "patch_local_attention_logit_bias": (
+                    restore_cfg.patch_local_attention_logit_bias
                 ),
             }
         if restore_cfg is not None and restore_cfg.patch_grid_fusion:
@@ -143,9 +164,67 @@ class PixDiTTrainer(nn.Module):
                 "wrapped_reference_patch_valid_fraction": (
                     restore_cfg.wrapped_reference_patch_valid_fraction
                 ),
+                "patch_render_query_source": (
+                    restore_cfg.patch_render_query_source
+                ),
+                "patch_render_query_detach_source": (
+                    restore_cfg.patch_render_query_detach_source
+                ),
+                "wrapped_reference_query_mask": (
+                    restore_cfg.wrapped_reference_query_mask
+                ),
+                "wrapped_reference_key_mask": (
+                    restore_cfg.wrapped_reference_key_mask
+                ),
+                "wrapped_reference_sparse_tokens": (
+                    restore_cfg.wrapped_reference_sparse_tokens
+                ),
+                "wrapped_reference_sparse_attention_backend": (
+                    restore_cfg.wrapped_reference_sparse_attention_backend
+                ),
+                "wrapped_reference_flow_apply_mask": (
+                    restore_cfg.wrapped_reference_flow_apply_mask
+                ),
+                "wrapped_reference_transplant_enabled": (
+                    restore_cfg.wrapped_reference_transplant
+                ),
+                "wrapped_reference_transplant_block": (
+                    restore_cfg.wrapped_reference_transplant_block
+                ),
+                "wrapped_reference_transplant_valid_fraction": (
+                    restore_cfg.wrapped_reference_transplant_valid_fraction
+                ),
+                "wrapped_reference_transplant_confidence": (
+                    restore_cfg.wrapped_reference_transplant_confidence
+                ),
                 "view_attention_policy": (
                     restore_cfg.view_attention_policy
                 ),
+                "view_attention_matrix": (
+                    restore_cfg.view_attention_matrix
+                ),
+            }
+        if restore_cfg is not None:
+            reference_pit_kwargs = {
+                "render_pit_enabled": restore_cfg.render_pit_enabled,
+                "pit_attention_mode": restore_cfg.pit_attention_mode,
+                "reference_pit_enabled": (
+                    restore_cfg.reference_pit_enabled
+                ),
+            }
+        if restore_cfg is not None and restore_cfg.patch_skip_enabled:
+            patch_skip_kwargs = {
+                "patch_skip_enabled": True,
+                "patch_skip_connections": (
+                    restore_cfg.patch_skip_connections
+                ),
+                "patch_skip_default_gate": (
+                    restore_cfg.patch_skip_default_gate
+                ),
+                "patch_skip_token_hidden_dim": (
+                    restore_cfg.patch_skip_token_hidden_dim
+                ),
+                "patch_skip_norm": restore_cfg.patch_skip_norm,
             }
         if restore_cfg is not None and restore_cfg.ref_output_target_enabled():
             ref_output_kwargs = {"ref_output_enabled": True}
@@ -180,9 +259,12 @@ class PixDiTTrainer(nn.Module):
             pit_adaln_post_modulation=pit_adaln_post_modulation,
             **patch_geometry_kwargs,
             **patch_correspondence_kwargs,
+            **patch_local_attention_kwargs,
             **patch_grid_fusion_kwargs,
             **patch_prope_kwargs,
             **wrapped_reference_kwargs,
+            **reference_pit_kwargs,
+            **patch_skip_kwargs,
             **ref_output_kwargs,
             **depth_channel_kwargs,
         )
@@ -247,6 +329,11 @@ class PixDiTTrainer(nn.Module):
             if isinstance(data_info, dict)
             else None
         )
+        wrapped_reference_confidence = (
+            data_info.get("wrapped_reference_confidence")
+            if isinstance(data_info, dict)
+            else None
+        )
         depth = (
             data_info.get("depth")
             if isinstance(data_info, dict)
@@ -274,6 +361,7 @@ class PixDiTTrainer(nn.Module):
                 prope_w2cs=prope_w2cs,
                 prope_intrinsics=prope_intrinsics,
                 wrapped_reference_validity=wrapped_reference_validity,
+                wrapped_reference_confidence=wrapped_reference_confidence,
                 depth=depth,
                 ref_output_target=ref_output_target,
             )
@@ -309,6 +397,7 @@ class PixDiTTrainer(nn.Module):
             prope_w2cs=prope_w2cs,
             prope_intrinsics=prope_intrinsics,
             wrapped_reference_validity=wrapped_reference_validity,
+            wrapped_reference_confidence=wrapped_reference_confidence,
             depth=depth,
             ref_output_target=ref_output_target,
         )
@@ -350,6 +439,14 @@ class PixDiTTrainer(nn.Module):
         patch_grid = getattr(self.core, "last_patch_grid_fusion", None)
         if patch_grid is not None:
             result["patch_grid_fusion"] = patch_grid
+        transplant = getattr(
+            self.core, "last_wrapped_reference_transplant", None
+        )
+        if transplant is not None:
+            result["wrapped_reference_transplant"] = transplant
+        patch_skips = getattr(self.core, "last_patch_skips", None)
+        if patch_skips is not None:
+            result["patch_skips"] = patch_skips
         return result
 
     def forward_with_dpmsolver(self, x, timestep, y=None, mask=None, **kwargs):
