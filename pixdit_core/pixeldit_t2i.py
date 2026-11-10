@@ -340,6 +340,7 @@ def apply_view_attention_policy(
     grid_width: int = None,
     local_neighbourhood: int = 3,
     local_attention_logit_bias: float = 0.0,
+    render_reference_query: torch.Tensor = None,
 ) -> torch.Tensor:
     """Run image-only SDPA with directional per-view visibility.
 
@@ -386,6 +387,23 @@ def apply_view_attention_policy(
         view_query_valid_mask = view_query_valid_mask.to(
             device=query.device,
             dtype=torch.bool,
+        )
+    if render_reference_query is not None:
+        expected_query = (
+            batch,
+            query.shape[1],
+            tokens_per_view,
+            query.shape[-1],
+        )
+        if tuple(render_reference_query.shape) != expected_query:
+            raise ValueError(
+                "render-reference query must be "
+                f"{expected_query}, got "
+                f"{tuple(render_reference_query.shape)}"
+            )
+        render_reference_query = render_reference_query.to(
+            device=query.device,
+            dtype=query.dtype,
         )
     if reference_attention_mode not in PATCH_REFERENCE_ATTENTION_MODES:
         raise ValueError(
@@ -558,12 +576,44 @@ def apply_view_attention_policy(
                     key_valid_parts,
                     dim=2,
                 )[:, None, :1]
+        query_part = query[:, :, query_start:query_end]
+        attention_key = torch.cat(key_parts, dim=2)
+        attention_scale = None
+        if query_view == 0 and render_reference_query is not None:
+            # One render query participates in a single joint softmax over
+            # render/self and reference keys, but its source is edge-specific:
+            # evolving render features score non-reference keys, while the
+            # fixed pre-noise combined-render features score reference keys.
+            #
+            # Source-gated doubled Q/K dimensions express those two dot
+            # products exactly without materializing a per-head score-bias
+            # tensor. Values keep the original head dimension.
+            original_head_dim = query_part.shape[-1]
+            query_part = torch.cat(
+                [query_part, render_reference_query],
+                dim=-1,
+            )
+            reference_end = num_views - int(wrapped_reference_view)
+            gated_key_parts = []
+            for source, key_part in zip(sources, key_parts):
+                zeros = torch.zeros_like(key_part)
+                if 1 <= source < reference_end:
+                    gated_key_parts.append(
+                        torch.cat([zeros, key_part], dim=-1)
+                    )
+                else:
+                    gated_key_parts.append(
+                        torch.cat([key_part, zeros], dim=-1)
+                    )
+            attention_key = torch.cat(gated_key_parts, dim=2)
+            attention_scale = original_head_dim ** -0.5
         output = F.scaled_dot_product_attention(
-            query[:, :, query_start:query_end],
-            torch.cat(key_parts, dim=2),
+            query_part,
+            attention_key,
             torch.cat(value_parts, dim=2),
             dropout_p=0.0,
             attn_mask=attention_mask,
+            scale=attention_scale,
         )
         if view_query_valid_mask is not None:
             output = output * view_query_valid_mask[
@@ -1457,6 +1507,7 @@ class MMDiTJointAttention(nn.Module):
             local_attention_logit_bias: float = 0.0,
             render_query_x: torch.Tensor = None,
             render_query_mask: torch.Tensor = None,
+            render_reference_query_x: torch.Tensor = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # y is None when the text stream is disabled: the attention then runs single-stream over
         # the image tokens alone. Everything text-shaped below is skipped rather than fed zeros, so
@@ -1519,6 +1570,39 @@ class MMDiTJointAttention(nn.Module):
             raise ValueError(
                 "render query override mask requires render_query_x"
             )
+        if (
+            render_query_x is not None
+            and render_reference_query_x is not None
+        ):
+            raise ValueError(
+                "full render-query replacement and reference-only render "
+                "queries are mutually exclusive"
+            )
+        render_reference_query = None
+        if render_reference_query_x is not None:
+            if not joint_views or num_views < 2:
+                raise ValueError(
+                    "reference-only render queries require merged "
+                    "multi-view attention"
+                )
+            expected = (By, Nx, C)
+            if tuple(render_reference_query_x.shape) != expected:
+                raise ValueError(
+                    "reference-only render query input must be "
+                    f"{expected}, got "
+                    f"{tuple(render_reference_query_x.shape)}"
+                )
+            render_reference_query = self._project_image_query(
+                render_reference_query_x
+            ).reshape(
+                By,
+                Nx,
+                self.num_heads,
+                self.head_dim,
+            )
+            render_reference_query = self.q_norm_x(
+                render_reference_query
+            )
 
         # Note the batch: image tokens are at B (== B*V), text at By. Using B here would be a
         # shape error at V>1 and a silent no-op at V=1.
@@ -1554,6 +1638,13 @@ class MMDiTJointAttention(nn.Module):
                 ],
                 dim=1,
             ).reshape_as(qx)
+        if render_reference_query is not None:
+            render_reference_query, _ = apply_rotary_emb(
+                render_reference_query,
+                render_reference_query,
+                freqs_cis=pos_img,
+            )
+            render_reference_query = render_reference_query.transpose(1, 2)
         if text_on and pos_txt is not None:
             qy, ky = apply_rotary_emb(qy, ky, freqs_cis=pos_txt)
 
@@ -1600,7 +1691,11 @@ class MMDiTJointAttention(nn.Module):
             reference_attention_mode != "global"
             or wrapped_attention_mode != "global"
         )
-        if view_attention_policy != "legacy" or local_attention:
+        if (
+            view_attention_policy != "legacy"
+            or local_attention
+            or render_reference_query is not None
+        ):
             if text_on:
                 raise ValueError(
                     "directional/local view attention policies are image-only"
@@ -1630,6 +1725,7 @@ class MMDiTJointAttention(nn.Module):
                 grid_width=grid_width,
                 local_neighbourhood=local_neighbourhood,
                 local_attention_logit_bias=local_attention_logit_bias,
+                render_reference_query=render_reference_query,
             )
         elif isolate_refs and num_views > 1:
             if not joint_views:
@@ -2764,6 +2860,7 @@ class MMDiTBlockT2I(nn.Module):
         local_attention_logit_bias=0.0,
         render_query_from_wrapped=False,
         wrapped_render_query_valid_mask=None,
+        render_reference_query_x=None,
         prope_w2cs=None,
         prope_intrinsics=None,
         grid_height=None,
@@ -2792,6 +2889,31 @@ class MMDiTBlockT2I(nn.Module):
                 wrapped_render_query_valid_mask,
             )
             render_query_mask = wrapped_render_query_valid_mask
+        normalized_render_reference_query = None
+        if render_reference_query_x is not None:
+            if num_views < 2 or x.shape[0] % num_views:
+                raise ValueError(
+                    "reference-only render queries require multiple "
+                    "b-major view rows"
+                )
+            expected = (
+                x.shape[0] // num_views,
+                x.shape[1],
+                x.shape[2],
+            )
+            if tuple(render_reference_query_x.shape) != expected:
+                raise ValueError(
+                    "reference-only render query tokens must be "
+                    f"{expected}, got "
+                    f"{tuple(render_reference_query_x.shape)}"
+                )
+            render_shift = shift_msa_x[::num_views]
+            render_scale = scale_msa_x[::num_views]
+            normalized_render_reference_query = apply_adaln(
+                self.norm_x1(render_reference_query_x),
+                render_shift,
+                render_scale,
+            )
         attn_x, attn_y = self.attn(
             x_norm,
             y_norm,
@@ -2815,6 +2937,7 @@ class MMDiTBlockT2I(nn.Module):
             local_attention_logit_bias,
             render_query_x,
             render_query_mask,
+            normalized_render_reference_query,
         )
         x = x + gate_msa_x * attn_x
         if self.patch_prope_attention is not None:
@@ -3331,10 +3454,12 @@ class PixDiT_T2I(nn.Module):
             "render",
             "wrapped_valid",
             "wrapped_fixed_valid",
+            "combined_fixed_reference",
         ):
             raise ValueError(
                 "patch render query source must be "
-                "render|wrapped_valid|wrapped_fixed_valid, got "
+                "render|wrapped_valid|wrapped_fixed_valid|"
+                "combined_fixed_reference, got "
                 f"{self.patch_render_query_source!r}"
             )
         if (
@@ -3349,7 +3474,8 @@ class PixDiT_T2I(nn.Module):
             )
         if (
             self.patch_render_query_detach_source
-            and self.patch_render_query_source == "render"
+            and self.patch_render_query_source
+            not in ("wrapped_valid", "wrapped_fixed_valid")
         ):
             raise ValueError(
                 "patch render query source detachment requires "
@@ -4769,6 +4895,7 @@ class PixDiT_T2I(nn.Module):
         prope_intrinsics=None,
         wrapped_reference_validity=None,
         wrapped_reference_confidence=None,
+        render_reference_query_image=None,
         depth=None,
         ref_output_target=False,
     ):
@@ -4890,6 +5017,45 @@ class PixDiT_T2I(nn.Module):
 
         pos = self.fetch_pos(Hs, Ws, x.device)
         x_patches = torch.nn.functional.unfold(x, kernel_size=self.patch_size, stride=self.patch_size).transpose(1, 2)
+        render_reference_query_tokens = None
+        if self.patch_render_query_source == "combined_fixed_reference":
+            base_batch = B // num_views
+            expected = (
+                base_batch,
+                self.in_channels,
+                H,
+                W,
+            )
+            if (
+                render_reference_query_image is None
+                or tuple(render_reference_query_image.shape) != expected
+            ):
+                actual = (
+                    None
+                    if render_reference_query_image is None
+                    else tuple(render_reference_query_image.shape)
+                )
+                raise ValueError(
+                    "combined-fixed reference queries require a pre-noise "
+                    "render image shaped "
+                    f"{expected}, got {actual}"
+                )
+            fixed_query_patches = F.unfold(
+                render_reference_query_image.to(
+                    device=x.device,
+                    dtype=x.dtype,
+                ),
+                kernel_size=self.patch_size,
+                stride=self.patch_size,
+            ).transpose(1, 2)
+            render_reference_query_tokens = self.s_embedder(
+                fixed_query_patches
+            )
+        elif render_reference_query_image is not None:
+            raise ValueError(
+                "render_reference_query_image is only valid with "
+                "patch_render_query_source=combined_fixed_reference"
+            )
 
         t_emb = self.t_embedder(t.view(-1)).view(B, -1, self.hidden_size)
 
@@ -4907,6 +5073,11 @@ class PixDiT_T2I(nn.Module):
         condition = torch.nn.functional.silu(t_emb)
 
         if self.wrapped_reference_sparse_tokens:
+            if render_reference_query_tokens is not None:
+                raise ValueError(
+                    "combined-fixed reference queries are not supported "
+                    "with sparse wrapped tokens"
+                )
             if s is not None:
                 raise ValueError(
                     "sparse wrapped tokens require internally computed "
@@ -5080,6 +5251,9 @@ class PixDiT_T2I(nn.Module):
                         geometric_view_valid_mask[:, -1]
                         if geometric_view_valid_mask is not None
                         else None
+                    ),
+                    render_reference_query_x=(
+                        render_reference_query_tokens
                     ),
                     prope_w2cs=prope_w2cs,
                     prope_intrinsics=prope_intrinsics,

@@ -70,6 +70,7 @@ class PixDiTTrainer(nn.Module):
         patch_local_attention_kwargs = {}
         patch_grid_fusion_kwargs = {}
         patch_prope_kwargs = {}
+        patch_render_query_kwargs = {}
         wrapped_reference_kwargs = {}
         reference_pit_kwargs = {}
         patch_skip_kwargs = {}
@@ -155,20 +156,23 @@ class PixDiTTrainer(nn.Module):
                 "patch_prope_attention_enabled": True,
                 "prope_freq_base": restore_cfg.prope_freq_base,
             }
-        if (
-            restore_cfg is not None
-            and restore_cfg.wrapped_reference_view
-        ):
-            wrapped_reference_kwargs = {
-                "wrapped_reference_view_enabled": True,
-                "wrapped_reference_patch_valid_fraction": (
-                    restore_cfg.wrapped_reference_patch_valid_fraction
-                ),
+        if restore_cfg is not None:
+            patch_render_query_kwargs = {
                 "patch_render_query_source": (
                     restore_cfg.patch_render_query_source
                 ),
                 "patch_render_query_detach_source": (
                     restore_cfg.patch_render_query_detach_source
+                ),
+            }
+        if (
+            restore_cfg is not None
+            and restore_cfg.wrapped_reference_model_view_enabled()
+        ):
+            wrapped_reference_kwargs = {
+                "wrapped_reference_view_enabled": True,
+                "wrapped_reference_patch_valid_fraction": (
+                    restore_cfg.wrapped_reference_patch_valid_fraction
                 ),
                 "wrapped_reference_query_mask": (
                     restore_cfg.wrapped_reference_query_mask
@@ -262,6 +266,7 @@ class PixDiTTrainer(nn.Module):
             **patch_local_attention_kwargs,
             **patch_grid_fusion_kwargs,
             **patch_prope_kwargs,
+            **patch_render_query_kwargs,
             **wrapped_reference_kwargs,
             **reference_pit_kwargs,
             **patch_skip_kwargs,
@@ -334,6 +339,11 @@ class PixDiTTrainer(nn.Module):
             if isinstance(data_info, dict)
             else None
         )
+        render_reference_query_image = (
+            data_info.get("render_reference_query_image")
+            if isinstance(data_info, dict)
+            else None
+        )
         depth = (
             data_info.get("depth")
             if isinstance(data_info, dict)
@@ -362,6 +372,9 @@ class PixDiTTrainer(nn.Module):
                 prope_intrinsics=prope_intrinsics,
                 wrapped_reference_validity=wrapped_reference_validity,
                 wrapped_reference_confidence=wrapped_reference_confidence,
+                render_reference_query_image=(
+                    render_reference_query_image
+                ),
                 depth=depth,
                 ref_output_target=ref_output_target,
             )
@@ -398,6 +411,7 @@ class PixDiTTrainer(nn.Module):
             prope_intrinsics=prope_intrinsics,
             wrapped_reference_validity=wrapped_reference_validity,
             wrapped_reference_confidence=wrapped_reference_confidence,
+            render_reference_query_image=render_reference_query_image,
             depth=depth,
             ref_output_target=ref_output_target,
         )
