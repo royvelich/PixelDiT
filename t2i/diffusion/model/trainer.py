@@ -1,3 +1,4 @@
+import copy as _copy_mod
 import sys
 from pathlib import Path
 
@@ -273,6 +274,44 @@ class PixDiTTrainer(nn.Module):
             **ref_output_kwargs,
             **depth_channel_kwargs,
         )
+        if restore_cfg is not None and getattr(restore_cfg, "dtm", False):
+            # DTM head time sigma gets its OWN embedder (the backbone t_embedder now encodes the chain level). It is
+            # initialised as a copy of the PRETRAINED t_embedder at the first DTM forward (after the checkpoint is
+            # loaded), so the pixel head starts as the pretrained "denoise at noise level sigma" decoder. The
+            # persistent buffer records that the copy happened, so resumed runs keep their trained head embedder.
+            import copy as _copy
+            self.core.dtm_head_t_embedder = _copy.deepcopy(self.core.t_embedder)
+            self.core.register_buffer("dtm_head_init_done", torch.zeros((), dtype=torch.uint8), persistent=True)
+            # The head also sees the CURRENT state's pixels (not only 16x16-patch backbone tokens): a second pixel
+            # embedder added to the head's input tokens, projection zero-initialised (exact no-op at start).
+            pe = self.core.pixel_embedder
+            self.core.dtm_cond_pixel_embedder = type(pe)(pe.in_channels, pe.hidden_size_output, use_pixel_abs_pos=False)
+            torch.nn.init.zeros_(self.core.dtm_cond_pixel_embedder.proj.weight)
+            torch.nn.init.zeros_(self.core.dtm_cond_pixel_embedder.proj.bias)
+            # Scale of the normalised backbone tokens fed to the head (set at the first DTM forward).
+            self.core.dtm_s_gain = torch.nn.Parameter(torch.ones(()))
+            # DTM paper: the head also receives the outer step t (head(h_t, t, Y_s, s)). Zero-init output so the
+            # head starts exactly as the pretrained sigma-conditioned decoder.
+            if getattr(restore_cfg, "dtm_head_type", "pit") == "mlp":
+                from pixdit_core.pixeldit_t2i import DTMMLPHead
+                P = self.core.patch_size
+                self.core.dtm_mlp_head = DTMMLPHead(self.core.in_channels * P * P, self.core.hidden_size)
+            self.core.dtm_head_outer_embedder = _copy.deepcopy(self.core.t_embedder)
+            for prm in self.core.dtm_head_outer_embedder.mlp[-1].parameters():
+                torch.nn.init.zeros_(prm)
+            self.core.register_buffer("dtm_s_gain_init", torch.zeros((), dtype=torch.uint8), persistent=True)
+
+        if restore_cfg is not None and getattr(restore_cfg, "dtm", False) and getattr(restore_cfg, "dtm_kernel", "") == "cond":
+            # S_k enters the render row pixel-aligned: extra patch + pixel embedders whose outputs are ADDED to the
+            # x_t tokens. Initialised lazily from the pretrained embedders (weights copied, bias zero) at the first
+            # forward, or left zero if DTM_COND_INIT=zero.
+            self.core.dtm_cond_patch_embedder = _copy_mod.deepcopy(self.core.s_embedder)
+            pe = self.core.pixel_embedder
+            self.core.dtm_cond_pix_embedder = type(pe)(pe.in_channels, pe.hidden_size_output, use_pixel_abs_pos=False)
+            for mod in (self.core.dtm_cond_patch_embedder, self.core.dtm_cond_pix_embedder):
+                for prm in mod.parameters():
+                    torch.nn.init.zeros_(prm)
+            self.core.register_buffer("dtm_cond_init_done", torch.zeros((), dtype=torch.uint8), persistent=True)
 
         self.image_size = int(image_size)
         self.patch_size = patch_size
@@ -377,7 +416,13 @@ class PixDiTTrainer(nn.Module):
                 ),
                 depth=depth,
                 ref_output_target=ref_output_target,
+                dtm_backbone_x=(data_info.get("dtm_backbone_x") if isinstance(data_info, dict) else None),
+                dtm_level_t=(data_info.get("dtm_level_t") if isinstance(data_info, dict) else None),
+                dtm_cond_x=(data_info.get("dtm_cond_x") if isinstance(data_info, dict) else None),
+                dtm_outer_t=(data_info.get("dtm_outer_t") if isinstance(data_info, dict) else None),
+                dtm_cache=(data_info.get("dtm_cache") if isinstance(data_info, dict) else None),
             )
+            out = self._dtm_x0_to_velocity(x, timestep, out)
             return self._with_ref_output({"x": out, "repa_loss": None})
         if y.dim() == 4:
             y_proc = y.squeeze(1)
@@ -414,6 +459,11 @@ class PixDiTTrainer(nn.Module):
             render_reference_query_image=render_reference_query_image,
             depth=depth,
             ref_output_target=ref_output_target,
+            dtm_backbone_x=(data_info.get("dtm_backbone_x") if isinstance(data_info, dict) else None),
+            dtm_level_t=(data_info.get("dtm_level_t") if isinstance(data_info, dict) else None),
+                dtm_cond_x=(data_info.get("dtm_cond_x") if isinstance(data_info, dict) else None),
+                dtm_outer_t=(data_info.get("dtm_outer_t") if isinstance(data_info, dict) else None),
+                dtm_cache=(data_info.get("dtm_cache") if isinstance(data_info, dict) else None),
         )
         repa_loss = None
         if repa_tokens is not None:
@@ -443,6 +493,7 @@ class PixDiTTrainer(nn.Module):
                 else:
                     repa_tokens = F.normalize(repa_tokens, dim=-1)
                     repa_loss = -((proj_tokens * repa_tokens).sum(dim=-1)).mean()
+        out = self._dtm_x0_to_velocity(x, timestep, out)
         return self._with_ref_output({"x": out, "repa_loss": repa_loss})
 
     def _with_ref_output(self, result):
@@ -462,6 +513,23 @@ class PixDiTTrainer(nn.Module):
         if patch_skips is not None:
             result["patch_skips"] = patch_skips
         return result
+
+    @staticmethod
+    def _dtm_x0_to_velocity(x, timestep, out):
+        """restore.dtm anchored kernel: the network predicts the clean NEXT state x0_hat and the flow velocity is
+        derived as v = (x_t - x0_hat) / sigma, so v carries the exact noise term of x_t. (Regressing v directly let the
+        model ignore the noise in x_t at a cost of only (1 - w)^2, and every sampler then ended at x0 + (1 - w) eps.)
+        Applied here so training and every sampler see the same parameterisation."""
+        try:
+            from restore.config import get_active
+        except ImportError:
+            return out
+        rcfg = get_active()
+        if (rcfg is None or not getattr(rcfg, "dtm", False) or getattr(rcfg, "dtm_kernel", "head") != "anchored"
+                or not getattr(rcfg, "dtm_x0_param", False)):
+            return out
+        sig = (torch.as_tensor(timestep, device=out.device).float().reshape(-1) / 1000.0).clamp_min(0.02).view(-1, 1, 1, 1)
+        return ((x.float() - out.float()) / sig).to(out.dtype)
 
     def forward_with_dpmsolver(self, x, timestep, y=None, mask=None, **kwargs):
         out = self.forward(x, timestep, y, mask, **kwargs)

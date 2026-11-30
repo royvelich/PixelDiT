@@ -1,3 +1,4 @@
+import os
 import math
 
 import torch
@@ -3150,6 +3151,48 @@ class MMDiTBlockT2I(nn.Module):
         return x
 
 
+
+class _DTMMLPBlock(nn.Module):
+    """AdaLN-modulated residual MLP block (DiT-style; zero-init modulation = identity at start)."""
+
+    def __init__(self, width, ratio):
+        super().__init__()
+        self.norm = nn.LayerNorm(width, elementwise_affine=False, eps=1e-6)
+        self.ada = nn.Linear(width, 3 * width)
+        nn.init.zeros_(self.ada.weight); nn.init.zeros_(self.ada.bias)
+        self.mlp = nn.Sequential(nn.Linear(width, ratio * width), nn.GELU(approximate="tanh"), nn.Linear(ratio * width, width))
+
+    def forward(self, x, c):
+        shift, scale, gate = self.ada(c).chunk(3, dim=-1)
+        return x + gate * self.mlp(self.norm(x) * (1 + scale) + shift)
+
+
+class DTMMLPHead(nn.Module):
+    """Transition Matching (Shaul et al. 2025) head: a small per-token MLP flow model. Each 16x16 patch token
+    of the noisy difference Y_s is processed INDEPENDENTLY, conditioned on its backbone token h_t (linear
+    projection) and on the inner/outer times through AdaLN. Output = that patch's inner velocity (zero at init)."""
+
+    def __init__(self, tok_dim, cond_dim, width=1024, depth=6, ratio=3):
+        super().__init__()
+        self.in_y = nn.Linear(tok_dim, width)
+        self.in_h = nn.Linear(cond_dim, width)
+        self.t_proj = nn.Linear(cond_dim, width)
+        self.blocks = nn.ModuleList([_DTMMLPBlock(width, ratio) for _ in range(depth)])
+        self.norm_out = nn.LayerNorm(width, elementwise_affine=False, eps=1e-6)
+        self.ada_out = nn.Linear(width, 2 * width)
+        self.out = nn.Linear(width, tok_dim)
+        for m in (self.ada_out, self.out):
+            nn.init.zeros_(m.weight); nn.init.zeros_(m.bias)
+
+    def forward(self, y_tok, h_tok, t_emb):
+        x = self.in_y(y_tok) + self.in_h(h_tok)
+        c = self.t_proj(nn.functional.silu(t_emb))
+        c_act = nn.functional.silu(c)
+        for blk in self.blocks:
+            x = blk(x, c_act)
+        shift, scale = self.ada_out(c_act).chunk(2, dim=-1)
+        return self.out(self.norm_out(x) * (1 + scale) + shift)
+
 class PixDiT_T2I(nn.Module):
     def __init__(
         self,
@@ -4898,6 +4941,11 @@ class PixDiT_T2I(nn.Module):
         render_reference_query_image=None,
         depth=None,
         ref_output_target=False,
+        dtm_backbone_x=None,
+        dtm_level_t=None,
+        dtm_cond_x=None,
+        dtm_outer_t=None,
+        dtm_cache=None,
     ):
         """``num_views`` > 1 means ``x`` holds V views per sample, stacked **b-major** on the
         batch axis (row ``b*V + v``); see ``merge_views``. The views meet only inside the patch
@@ -4908,6 +4956,28 @@ class PixDiT_T2I(nn.Module):
         ``t`` is per row (length ``B*V``); ``y`` and ``mask`` are per SAMPLE (length ``B``),
         because the text stream is shared across a sample's views.
         """
+        # Difference Transition Matching (restore.dtm): the patch backbone reads the CURRENT chain state
+        # (render rows <- dtm_backbone_x, reference rows unchanged) at the chain-level time dtm_level_t, while
+        # the pixel head reads the head flow state x (= Y_sigma) at the head time t. Only render rows decode.
+        dtm_head_x = None
+        dtm_t_head = None
+        if os.environ.get("DTM_DEBUG") and getattr(self, "_dtm_dbg", 0) < 4:
+            self._dtm_dbg = getattr(self, "_dtm_dbg", 0) + 1
+            print(f"[dtm-debug] training={self.training} x={tuple(x.shape)} |x|={float(x.float().abs().mean()):.3f} "
+                  f"t={[round(float(v), 1) for v in torch.as_tensor(t).reshape(-1)[:4]]} num_views={num_views} "
+                  f"backbone_x={'None' if dtm_backbone_x is None else (tuple(dtm_backbone_x.shape), round(float(dtm_backbone_x.float().abs().mean()), 3))} "
+                  f"level={None if dtm_level_t is None else [round(float(v), 1) for v in dtm_level_t.reshape(-1)[:4]]}", flush=True)
+        if dtm_backbone_x is not None:
+            if dtm_level_t is None:
+                raise ValueError("dtm_backbone_x requires dtm_level_t")
+            dtm_head_x = x
+            xb = x.clone()
+            xb.view(x.shape[0] // num_views, num_views, *x.shape[1:])[:, 0] = dtm_backbone_x.to(x.dtype)
+            x = xb
+            dtm_t_head = t
+            t = dtm_level_t.to(device=x.device, dtype=t.dtype if torch.is_tensor(t) else torch.float32
+                               ).reshape(-1).repeat_interleave(num_views)
+
         B, _, H, W = x.shape          # B here is B*V: one row per (sample, view)
         self.last_ref_output = None
         self.last_patch_grid_fusion = None
@@ -5058,6 +5128,28 @@ class PixDiT_T2I(nn.Module):
             )
 
         t_emb = self.t_embedder(t.view(-1)).view(B, -1, self.hidden_size)
+        dtm_head_emb = None
+        if dtm_head_x is not None:
+            head_embedder = getattr(self, "dtm_head_t_embedder", None)
+            if head_embedder is None:
+                raise RuntimeError("restore.dtm needs core.dtm_head_t_embedder (built by PixDiTTrainer)")
+            flag = getattr(self, "dtm_head_init_done", None)
+            if flag is not None and int(flag) == 0:
+                with torch.no_grad():                       # in place: optimizer/DDP keep the same tensors
+                    for dst, src in zip(head_embedder.parameters(), self.t_embedder.parameters()):
+                        dst.copy_(src)
+                    cond = getattr(self, "dtm_cond_pixel_embedder", None)
+                    if cond is not None and os.environ.get("DTM_COND_INIT", "pretrained") == "pretrained":
+                        # S_k enters the head at the pretrained pixel-token scale (like x_t does normally),
+                        # instead of from a zero projection that a fine-tuning LR can barely grow.
+                        cond.proj.weight.copy_(self.pixel_embedder.proj.weight)
+                        cond.proj.bias.copy_(self.pixel_embedder.proj.bias)
+                    flag.fill_(1)
+            dtm_head_emb = head_embedder(dtm_t_head.reshape(-1)).view(B, -1, self.hidden_size)
+            outer_emb = getattr(self, "dtm_head_outer_embedder", None)
+            if dtm_outer_t is not None and outer_emb is not None:
+                ot = dtm_outer_t.to(device=x.device, dtype=torch.float32).reshape(-1).repeat_interleave(num_views)
+                dtm_head_emb = dtm_head_emb + outer_emb(ot).view(B, -1, self.hidden_size)
 
         text_on = y is not None
         y_emb, Ltxt, Btxt = None, 0, B // num_views
@@ -5112,8 +5204,47 @@ class PixDiT_T2I(nn.Module):
                 W,
             )
 
-        if s is None:
+        dtm_cond_rows = None
+        if dtm_cond_x is not None:
+            # restore.dtm kernel=cond: lazy init of the S_k embedders from the pretrained ones (bias stays zero).
+            flag = getattr(self, "dtm_cond_init_done", None)
+            if flag is not None and int(flag) == 0:
+                with torch.no_grad():
+                    if os.environ.get("DTM_COND_INIT", "pretrained") == "pretrained":
+                        for dst, src in ((self.dtm_cond_patch_embedder, self.s_embedder),
+                                         (self.dtm_cond_pix_embedder, self.pixel_embedder)):
+                            for (n_d, p_d), (n_s, p_s) in zip(dst.named_parameters(), src.named_parameters()):
+                                if p_d.shape == p_s.shape and not n_d.endswith("bias"):
+                                    p_d.copy_(p_s)
+                    flag.fill_(1)
+            dtm_cond_rows = torch.zeros_like(x)
+            dtm_cond_rows.view(B // num_views, num_views, *x.shape[1:])[:, 0] = dtm_cond_x.to(x.dtype)
+        # DTM sampling: the backbone reads only (S_k, outer t, refs), never Y_s or the inner time, so its tokens
+        # are identical for every inner step of one outer step. The sampler passes one dict per outer step;
+        # the first call stores the normalised tokens s_n, later calls skip the 26 patch blocks (paper: the
+        # backbone runs once per transition, the head N times).
+        dtm_cached = (dtm_cache is not None and dtm_head_x is not None and "s_n" in dtm_cache
+                      and dtm_cache["s_n"].shape[0] == B)
+        if dtm_cached:
+            s_n = dtm_cache["s_n"]
+            s = torch.nn.functional.silu(dtm_head_emb.to(s_n.dtype) + s_n)
+            mlp_head = getattr(self, "dtm_mlp_head", None)
+            if mlp_head is not None:
+                row0 = torch.arange(B, device=x.device) % num_views == 0
+                P = self.patch_size
+                y_tok = torch.nn.functional.unfold(dtm_head_x[row0], kernel_size=P, stride=P).transpose(1, 2)
+                v_tok = mlp_head(y_tok.to(s_n.dtype), s_n[row0], dtm_head_emb[row0].to(s_n.dtype))
+                v = torch.nn.functional.fold(v_tok.transpose(1, 2).float(), (H, W), kernel_size=P, stride=P)
+                output = v.new_zeros((B, self.out_channels, H, W))
+                output[row0] = v
+                return output.to(x.dtype)
+        if s is None and not dtm_cached:
             s0 = self.s_embedder(x_patches)
+            if dtm_cond_rows is not None:
+                cond_tok = self.dtm_cond_patch_embedder(torch.nn.functional.unfold(
+                    dtm_cond_rows, kernel_size=self.patch_size, stride=self.patch_size).transpose(1, 2))
+                row0 = (torch.arange(B, device=x.device) % num_views == 0).to(cond_tok.dtype).view(B, 1, 1)
+                s0 = s0 + cond_tok * row0
             if depth is not None:
                 depth_patches = F.unfold(
                     depth,
@@ -5305,7 +5436,35 @@ class PixDiT_T2I(nn.Module):
                         s,
                         saved_patch_skips,
                     )
-            s = torch.nn.functional.silu(t_emb + s)
+            if dtm_head_emb is None:
+                s = torch.nn.functional.silu(t_emb + s)
+            else:
+                # DTM: the backbone never sees the head's input Y_sigma, and nothing bounded |s|, so training
+                # inflated s by ~1e4 and drowned Y_sigma in the head (it stopped depending on its own input).
+                # Normalise s to unit RMS per token and rescale with a learnable gain initialised to the
+                # pretrained RMS of s (measured at the first DTM forward), so s can change direction but not
+                # blow up in magnitude.
+                rms = s.float().pow(2).mean(-1, keepdim=True).add(1e-6).sqrt()
+                gain = getattr(self, "dtm_s_gain", None)
+                if gain is not None and int(self.dtm_s_gain_init) == 0:
+                    with torch.no_grad():
+                        gain.fill_(float(rms.mean()))
+                        self.dtm_s_gain_init.fill_(1)
+                s_n = (s.float() / rms).to(s.dtype) * (gain if gain is not None else 1.0)
+                if dtm_cache is not None:
+                    dtm_cache["s_n"] = s_n.detach()
+                s = torch.nn.functional.silu(dtm_head_emb + s_n)
+                mlp_head = getattr(self, "dtm_mlp_head", None)
+                if mlp_head is not None:
+                    # Paper head: per-token MLP on the render row only; ref rows get zero output (no loss on them).
+                    row0 = torch.arange(B, device=x.device) % num_views == 0
+                    P = self.patch_size
+                    y_tok = torch.nn.functional.unfold(dtm_head_x[row0], kernel_size=P, stride=P).transpose(1, 2)
+                    v_tok = mlp_head(y_tok.to(s_n.dtype), s_n[row0], dtm_head_emb[row0].to(s_n.dtype))
+                    v = torch.nn.functional.fold(v_tok.transpose(1, 2).float(), (H, W), kernel_size=P, stride=P)
+                    output = v.new_zeros((B, self.out_channels, H, W))
+                    output[row0] = v
+                    return output.to(x.dtype)
         elif (
             self.patch_grid_fusion is not None
             or self.patch_skip_router is not None
@@ -5335,8 +5494,10 @@ class PixDiT_T2I(nn.Module):
             if self.wrapped_reference_view_enabled:
                 keep_non_reference |= view_indices == num_views - 1
             pixel_row_mask &= keep_non_reference
+        if dtm_head_x is not None:
+            pixel_row_mask &= view_indices == 0            # the head decodes the difference row only
         pixel_rows = int(pixel_row_mask.sum().item())
-        pixel_x = x[pixel_row_mask]
+        pixel_x = (x if dtm_head_x is None else dtm_head_x)[pixel_row_mask]
         s_cond = s.view(B, L, self.hidden_size)[pixel_row_mask].reshape(
             pixel_rows * L,
             self.hidden_size,
@@ -5347,6 +5508,18 @@ class PixDiT_T2I(nn.Module):
             img_width=W,
             patch_size=self.patch_size,
         )
+        if dtm_head_x is not None and getattr(self, "dtm_cond_pixel_embedder", None) is not None:
+            # DTM head conditioning on the current state's own pixels (render rows of the swapped x = S_k).
+            x_pixels = x_pixels + self.dtm_cond_pixel_embedder(
+                x[pixel_row_mask], img_height=H, img_width=W, patch_size=self.patch_size,
+            )
+        if dtm_cond_rows is not None:
+            cond_pix = self.dtm_cond_pix_embedder(
+                dtm_cond_rows[pixel_row_mask], img_height=H, img_width=W, patch_size=self.patch_size,
+            )
+            row0 = (view_indices[pixel_row_mask] == 0).to(cond_pix.dtype)
+            row0 = row0.repeat_interleave(cond_pix.shape[0] // max(1, pixel_rows))
+            x_pixels = x_pixels + cond_pix * row0.view(-1, *([1] * (cond_pix.dim() - 1)))
         if depth is not None:
             x_pixels = x_pixels + self._embed_pixel_depth(
                 depth[pixel_row_mask],
