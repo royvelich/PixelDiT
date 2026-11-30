@@ -1454,9 +1454,17 @@ class MMDiTJointAttention(nn.Module):
             qkv_bias: bool = False,
             attn_drop: float = 0.,
             proj_drop: float = 0.,
+            worldrope: bool = False,
+            worldrope_kwargs: dict = None,
     ) -> None:
         super().__init__()
         assert dim % num_heads == 0, 'dim should be divisible by num_heads'
+        # patch_pos_enc=worldrope: WorldRoPE (arXiv:2610.16337) REPLACES the per-view 2D image RoPE of this
+        # attention: per-token Gaussian depth supports + expected rotary operator across views.
+        self.worldrope = None
+        if worldrope:
+            from .worldrope import WorldRoPE
+            self.worldrope = WorldRoPE(dim, num_heads, **(worldrope_kwargs or {}))
         self.dim = dim
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
@@ -1509,6 +1517,9 @@ class MMDiTJointAttention(nn.Module):
             render_query_x: torch.Tensor = None,
             render_query_mask: torch.Tensor = None,
             render_reference_query_x: torch.Tensor = None,
+            worldrope_w2cs: torch.Tensor = None,
+            worldrope_Ks: torch.Tensor = None,
+            worldrope_image_hw: Tuple[int, int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # y is None when the text stream is disabled: the attention then runs single-stream over
         # the image tokens alone. Everything text-shaped below is skipped rather than fed zeros, so
@@ -1613,7 +1624,16 @@ class MMDiTJointAttention(nn.Module):
             qy = self.q_norm_y(qy)
             ky = self.k_norm_y(ky)
 
-        qx, kx = apply_rotary_emb(qx, kx, freqs_cis=pos_img)
+        if self.worldrope is not None:
+            if text_on or not joint_views or render_query_x is not None or render_reference_query_x is not None:
+                raise ValueError("patch_pos_enc=worldrope supports image-only joint multi-view attention "
+                                 "(no text stream, no render/reference query overrides)")
+            if worldrope_w2cs is None or worldrope_Ks is None or worldrope_image_hw is None or grid_width is None:
+                raise ValueError("patch_pos_enc=worldrope needs worldrope_w2cs, worldrope_Ks, image size and grid")
+            # Gaussian supports from the pre-QKV tokens, one sequence per sample: [B, V*N, C]
+            worldrope_supports = self.worldrope.predict_supports(x.reshape(By, num_views * Nx, C))
+        else:
+            qx, kx = apply_rotary_emb(qx, kx, freqs_cis=pos_img)
         if render_query_x is not None:
             render_query, _ = apply_rotary_emb(
                 render_query,
@@ -1755,6 +1775,14 @@ class MMDiTJointAttention(nn.Module):
                 attn_mask=mask_refs,
             )
             out_joint = torch.cat([out_open, out_refs], dim=2)
+        elif self.worldrope is not None:
+            if attn_mask is not None:
+                raise ValueError("patch_pos_enc=worldrope does not support attention masks")
+            out_joint = self.worldrope.attention(
+                q_joint, k_joint, v_joint, worldrope_supports, worldrope_w2cs, worldrope_Ks,
+                patches_x=grid_width, patches_y=Nx // grid_width,
+                image_width=worldrope_image_hw[1], image_height=worldrope_image_hw[0],
+            )
         else:
             out_joint = F.scaled_dot_product_attention(q_joint, k_joint, v_joint, dropout_p=0.0, attn_mask=attn_mask)
         out_x = out_joint[:, :, n_txt:, :]
@@ -2632,10 +2660,17 @@ class MMDiTBlockT2I(nn.Module):
         patch_prope_attention=False,
         prope_freq_base=100.0,
         render_query_detach_source=False,
+        patch_pos_enc="rope2d",
+        worldrope_kwargs=None,
+        patch_size=16,
     ):
         super().__init__()
         self.hidden_size = hidden_size
         self.groups = groups
+        if patch_pos_enc not in ("rope2d", "worldrope"):
+            raise ValueError(f"patch_pos_enc must be rope2d|worldrope, got {patch_pos_enc!r}")
+        self.patch_pos_enc = patch_pos_enc
+        self.patch_size = int(patch_size)
         self.head_dim = hidden_size // groups
         self.render_query_detach_source = bool(
             render_query_detach_source
@@ -2644,7 +2679,8 @@ class MMDiTBlockT2I(nn.Module):
         self.norm_x1 = RMSNorm(hidden_size, eps=1e-6)
         self.norm_y1 = RMSNorm(hidden_size, eps=1e-6)
 
-        self.attn = MMDiTJointAttention(hidden_size, num_heads=groups, qkv_bias=False)
+        self.attn = MMDiTJointAttention(hidden_size, num_heads=groups, qkv_bias=False,
+                                        worldrope=patch_pos_enc == "worldrope", worldrope_kwargs=worldrope_kwargs)
         self.patch_prope_norm = None
         self.patch_prope_attention = None
         if patch_prope_attention:
@@ -2915,6 +2951,18 @@ class MMDiTBlockT2I(nn.Module):
                 render_shift,
                 render_scale,
             )
+        worldrope_inputs = {}
+        if self.attn.worldrope is not None:
+            if prope_w2cs is None or prope_intrinsics is None or grid_height is None or grid_width is None:
+                raise ValueError("patch_pos_enc=worldrope requires calibrated cameras (prope_w2cs/intrinsics) and grid")
+            # PRoPE-normalized intrinsics (fx/W, fy/H, cx/W-0.5, cy/H-0.5) -> pixels of the patch-grid image
+            img_w, img_h = grid_width * self.patch_size, grid_height * self.patch_size
+            K = prope_intrinsics.float().clone()
+            K[..., 0, 0] *= img_w
+            K[..., 1, 1] *= img_h
+            K[..., 0, 2] = (K[..., 0, 2] + 0.5) * img_w
+            K[..., 1, 2] = (K[..., 1, 2] + 0.5) * img_h
+            worldrope_inputs = dict(worldrope_w2cs=prope_w2cs, worldrope_Ks=K, worldrope_image_hw=(img_h, img_w))
         attn_x, attn_y = self.attn(
             x_norm,
             y_norm,
@@ -2939,6 +2987,7 @@ class MMDiTBlockT2I(nn.Module):
             render_query_x,
             render_query_mask,
             normalized_render_reference_query,
+            **worldrope_inputs,
         )
         x = x + gate_msa_x * attn_x
         if self.patch_prope_attention is not None:
@@ -3235,6 +3284,8 @@ class PixDiT_T2I(nn.Module):
         patch_grid_fusion_isolate_reference: bool = True,
         patch_prope_attention_enabled: bool = False,
         prope_freq_base: float = 100.0,
+        patch_pos_enc: str = "rope2d",
+        worldrope_kwargs: dict = None,
         wrapped_reference_view_enabled: bool = False,
         wrapped_reference_patch_valid_fraction: float = 0.5,
         patch_render_query_source: str = "render",
@@ -3304,6 +3355,10 @@ class PixDiT_T2I(nn.Module):
             patch_prope_attention_enabled
         )
         self.prope_freq_base = float(prope_freq_base)
+        # patch_pos_enc=worldrope replaces the patch blocks' per-view 2D image RoPE with WorldRoPE; it uses the
+        # same calibrated cameras as the PRoPE sidecar (prope_w2cs / prope_intrinsics).
+        self.patch_pos_enc = str(patch_pos_enc)
+        self.worldrope_kwargs = dict(worldrope_kwargs or {})
         self.wrapped_reference_view_enabled = bool(
             wrapped_reference_view_enabled
         )
@@ -3704,6 +3759,9 @@ class PixDiT_T2I(nn.Module):
                 render_query_detach_source=(
                     self.patch_render_query_detach_source
                 ),
+                patch_pos_enc=self.patch_pos_enc,
+                worldrope_kwargs=self.worldrope_kwargs,
+                patch_size=patch_size,
             )
             for _ in range(self.patch_depth)
         ])
@@ -5068,7 +5126,7 @@ class PixDiT_T2I(nn.Module):
                     x.device,
                 )
             )
-        if self.patch_prope_attention_enabled:
+        if self.patch_prope_attention_enabled or self.patch_pos_enc == "worldrope":
             prope_w2cs, prope_intrinsics = self._prepare_prope_cameras(
                 prope_w2cs,
                 prope_intrinsics,
