@@ -157,6 +157,16 @@ class PixDiTTrainer(nn.Module):
                 "patch_prope_attention_enabled": True,
                 "prope_freq_base": restore_cfg.prope_freq_base,
             }
+        if restore_cfg is not None and getattr(restore_cfg, "patch_pos_enc", "rope2d") == "worldrope":
+            patch_prope_kwargs = {
+                **patch_prope_kwargs,
+                "patch_pos_enc": "worldrope",
+                "worldrope_kwargs": {
+                    "components": restore_cfg.worldrope_components,
+                    "min_depth": restore_cfg.worldrope_min_depth,
+                    "max_depth": restore_cfg.worldrope_max_depth,
+                },
+            }
         if restore_cfg is not None:
             patch_render_query_kwargs = {
                 "patch_render_query_source": (
